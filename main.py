@@ -1178,7 +1178,7 @@ def module_people_search(target, job_id, dob="", ssn="", oln="", extra=None):
         ("Instagram", f"https://www.instagram.com/explore/search/keyword/?q={name_plus}"),
         ("TikTok",    f"https://www.tiktok.com/search?q={name_plus}"),
         ("YouTube",   f"https://www.youtube.com/results?search_query={name_plus}"),
-        ("Reddit",    f"https://www.reddit.com/search/?q=%22{name_part}%22&type=user"),
+        ("Reddit",    "https://www.reddit.com/search/?q=" + urllib.parse.quote_plus(f'"{name_part}"') + "&type=user"),
     ]
     emit_section(lines, "SOCIAL MEDIA", social, seen)
 
@@ -1629,7 +1629,7 @@ def module_skip_trace(target, job_id, dob="", ssn="", oln="", extra=None):
     _, emp_dork_url = google_dork(name_part, terms="employer OR works OR employed")
     employment = [
         ("LinkedIn People Search",         f"https://www.linkedin.com/search/results/people/?keywords={name_plus}&origin=GLOBAL_SEARCH_HEADER"),
-        ("Google LinkedIn + State",        li_state_url),
+        ("Google LinkedIn + State" if state else "Google LinkedIn",        li_state_url),
         ("Google Employer Dork",           emp_dork_url),
         ("FEC Political Donations ★",      f"https://www.fec.gov/data/receipts/individual-contributions/?contributor_name={name_plus}"),
         ("OpenSecrets Donor Search ★",     f"https://www.opensecrets.org/donor-lookup/results?name={name_plus}"),
@@ -1931,12 +1931,12 @@ def module_social_footprint(target, job_id, dob="", ssn="", oln="", extra=None):
         idcrawl_sf += f"/{STATE_NAMES[state.upper()]}"
     realtime = [
         ("Social Searcher ★ FREE",        f"https://www.social-searcher.com/social-buzz/?q={name_plus}"),
-        ("Social Catfish (reverse ID)",   f"https://socialcatfish.com/search/?q={name_plus}"),
+        ("Social Catfish (PAID for results)",   f"https://socialcatfish.com/search/?q={name_plus}"),
         ("Sowsearch (FB Deep)",           f"https://sowsearch.info/search?q={name_plus}"),
         ("Boardreader (forums)",          f"https://boardreader.com/s/{name_plus}.html"),
         ("WhatsMyName (usernames)",       f"https://whatsmyname.app/?q={handle_for_tools}"),
         ("IDCrawl (social+records)",      idcrawl_sf),
-        ("Epieos (email→social)",         f"https://epieos.com/?q={name_plus}&t=name"),
+        ("Epieos (limited free)",         f"https://epieos.com/?q={name_plus}&t=name"),
     ]
     for name, url in realtime:
         lines.append(f"[{name}]")
@@ -1955,7 +1955,7 @@ def module_social_footprint(target, job_id, dob="", ssn="", oln="", extra=None):
     li = [
         ("LinkedIn People Search",     f"https://www.linkedin.com/search/results/people/?keywords={name_plus}"),
         ("Google LI Profile (exact)",  li_exact),
-        ("Google LI + Location",       li_loc),
+        *([("Google LI + Location",       li_loc)] if location_part else []),
     ]
     for name, url in li:
         lines.append(f"[{name}]")
@@ -1970,7 +1970,7 @@ def module_social_footprint(target, job_id, dob="", ssn="", oln="", extra=None):
     lines.append("")
     face = [
         ("Yandex ★ BEST for faces",  "https://yandex.com/images/"),
-        ("PimEyes (face search)",     "https://pimeyes.com/en"),
+        ("PimEyes (PAID for results)",     "https://pimeyes.com/en"),
         ("Lenso.ai (face search)",    "https://lenso.ai/en"),
         ("Google Reverse Image",      "https://images.google.com/"),
         ("TinEye",                    "https://tineye.com/"),
@@ -1996,7 +1996,7 @@ def module_social_footprint(target, job_id, dob="", ssn="", oln="", extra=None):
             f'"{nf}" site:instagram.com',
             f'"{nf}" site:twitter.com',
             f'"{nf}" site:linkedin.com',
-            f'"{nf}" "{location_part}" social media',
+            (f'"{nf}" "{location_part}" social media' if location_part else f'"{nf}" social media'),
             f'"{nf}" @gmail.com OR @yahoo.com OR @hotmail.com',
         ]
         for dork in dorks:
@@ -2217,7 +2217,7 @@ def module_photo_forensics(target, job_id, dob="", ssn="", oln="", extra=None):
             ("Yandex (Best for faces)", f"https://yandex.com/images/search?url={target_encoded}&rpt=imageview"),
             ("Bing Visual Search",      f"https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:{target_encoded}"),
             ("Lenso.ai (Face Search)",  f"https://lenso.ai/en?url={target_encoded}"),
-            ("PimEyes (Face Search)",   "https://pimeyes.com/en"),
+            ("PimEyes (PAID for results)",   "https://pimeyes.com/en"),
         ]
     else:
         rev = [
@@ -2226,7 +2226,7 @@ def module_photo_forensics(target, job_id, dob="", ssn="", oln="", extra=None):
             ("Yandex (Best for faces)", "https://yandex.com/images/"),
             ("Bing Visual Search",      "https://www.bing.com/images/search?view=detailv2&iss=sbi"),
             ("Lenso.ai (Face Search)",  "https://lenso.ai/en"),
-            ("PimEyes (Face Search)",   "https://pimeyes.com/en"),
+            ("PimEyes (PAID for results)",   "https://pimeyes.com/en"),
         ]
     for name, url in rev:
         lines.append(f"[{name}]")
@@ -2750,7 +2750,7 @@ def module_phone(target, job_id, dob="", ssn="", oln="", extra=None):
         ("FONEFINDER (carrier lookup)",              f"https://fonefinder.net/findphone.php?areacode={clean[:3]}&exchange={clean[3:6]}&thenumber={clean[6:]}"),
         ("USPHONEBOOK",                              f"https://www.usphonebook.com/{clean}"),
         ("411.COM",                                  f"https://www.411.com/phone/{clean}"),
-        ("TRUECALLER (community ID)",                f"https://www.truecaller.com/search/us/{clean}"),
+        ("TRUECALLER (login required, limited)",                f"https://www.truecaller.com/search/us/{clean}"),
     ]
     for name, url in sites:
         lines.append(f"[{name}]")
@@ -2874,8 +2874,8 @@ def module_email_investigate(target, job_id, dob="", ssn="", oln="", extra=None)
         ("TRUEPEOPLESEARCH ★ FREE",                f"https://www.truepeoplesearch.com/results?emailaddress={target}"),
         ("THATSTHEM ★ FREE",                       f"https://thatsthem.com/email/{target}"),
         ("EMAILREP (reputation)",                  f"https://emailrep.io/{target}"),
-        ("HUNTER.IO (verify)",                     f"https://hunter.io/email-verifier/{target}"),
-        ("EPIEOS (social lookup)",                 f"https://epieos.com/?q={target}&t=email"),
+        ("HUNTER.IO (free account, limited)",                     f"https://hunter.io/email-verifier/{target}"),
+        ("EPIEOS (limited free)",                 f"https://epieos.com/?q={target}&t=email"),
         ("GHunt (Google account OSINT)",           f"https://www.google.com/search?q=%22{target}%22+site:accounts.google.com"),
     ]
     lines.append("NOTE: Breach/leak data for this email is covered in the")
@@ -3023,15 +3023,20 @@ def module_breach_leak(target, job_id, dob="", ssn="", oln="", extra=None):
     lines.append("People Search, Skip Trace, or the general Dorks module.")
     lines.append("")
 
+    # A city/state entered with the name arrives as "Name, City ST". Quoting that
+    # whole string matches nothing, so the leak dorks use the name alone.
+    dork_subject = target
+    if "@" not in target and "," in target and (ex.get("city") or ex.get("state")):
+        dork_subject = target.split(",")[0].strip() or target
     dorks = [
-        f'"{target}" "combolist" OR "combo list"',
-        f'"{target}" "database dump" OR "db dump"',
-        f'"{target}" intext:password site:pastebin.com',
-        f'"{target}" site:rentry.co OR site:controlc.com',
-        f'"{target}" "leaked" filetype:txt OR filetype:csv OR filetype:sql',
-        f'"{target}" site:scylla.sh OR site:snusbase.com',
-        f'"{target}" "stealer log" OR "stealer logs"',
-        f'"{target}" site:intelx.io',
+        f'"{dork_subject}" "combolist" OR "combo list"',
+        f'"{dork_subject}" "database dump" OR "db dump"',
+        f'"{dork_subject}" intext:password site:pastebin.com',
+        f'"{dork_subject}" site:rentry.co OR site:controlc.com',
+        f'"{dork_subject}" "leaked" filetype:txt OR filetype:csv OR filetype:sql',
+        f'"{dork_subject}" site:scylla.sh OR site:snusbase.com',
+        f'"{dork_subject}" "stealer log" OR "stealer logs"',
+        f'"{dork_subject}" site:intelx.io',
     ]
     # When an email was supplied alongside a name target, add email-keyed leak dorks.
     if email_subject and email_subject != target:

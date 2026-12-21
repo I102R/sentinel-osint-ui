@@ -234,7 +234,7 @@ select.idf{cursor:pointer;}
         <div class="empty" id="emptyState">
           <div class="empty-icon">◎</div>
           <div class="empty-title">AWAITING TARGET</div>
-          <div class="empty-sub">21 OSINT modules running in parallel. People Search, Skip Trace, Social Footprint, Hit & Run, Public Records, Property, Photo Forensics, Username, Phone, Email, Plate, Business, Geolocation, WHOIS, DNS, Shodan, VirusTotal & more.</div>
+          <div class="empty-sub">22 OSINT modules running in parallel. People Search, Skip Trace, Social Footprint, Hit & Run, Public Records, Property, Photo Forensics, Username, Phone, Email, Plate, Business, Geolocation, WHOIS, DNS, Shodan, VirusTotal & more.</div>
           <div class="backend-cfg" id="backendCfg">
             <div class="cfg-label">BACKEND URL</div>
             <div class="cfg-row">
@@ -256,7 +256,7 @@ select.idf{cursor:pointer;}
         <button class="exp-btn" id="expBtn" onclick="exportReport()" disabled>⬇ EXPORT</button>
         <div style="font-family:Share Tech Mono,monospace;font-size:9px;color:var(--dim);text-align:center;line-height:1.7;margin-top:4px;">
           Parallel execution<br>
-          21 OSINT modules<br>
+          22 OSINT modules<br>
           Verified free tools<br>
           Export to .txt
         </div>
@@ -471,6 +471,8 @@ async function runInvestigation() {
   });
 
   const t0 = Date.now();
+  const finished = new Set();
+  let runFailed = false;
 
   try {
     const dob = document.getElementById('dobInput')?.value.trim() || '';
@@ -512,7 +514,6 @@ async function runInvestigation() {
     if (!job_id) throw new Error('No job ID returned by server.');
 
     let done = 0;
-    const finished = new Set();
     const markFinished = (id) => {
       if (id && !finished.has(id)) {
         finished.add(id);
@@ -576,26 +577,30 @@ async function runInvestigation() {
         }
       };
     });
-    // Any card still waiting never reported back: say so plainly.
-    mods.forEach(id => {
-      if (!finished.has(id) && modCards[id]) {
-        updateCard(modCards[id], 'error', streamEnded
-          ? 'NO RESULT: this module did not report back. This is NOT a negative result.'
-          : 'NO RESULT: the connection ended before this module reported. This is NOT a negative result.');
-      }
-    });
   } catch (e) {
     const errCard = document.createElement('div');
     errCard.style.cssText = 'padding:14px;border:1px solid var(--danger);border-radius:4px;font-family:Share Tech Mono,monospace;font-size:11px;color:var(--danger);';
-    errCard.textContent = `Error: ${e.message}`;
+    const friendly = /failed to fetch|networkerror|load failed/i.test(e.message)
+      ? 'Could not reach the server. It may be restarting or waking up. Wait one minute and run it again.'
+      : e.message;
+    errCard.textContent = `Error: ${friendly}`;
     resultsEl.insertBefore(errCard, resultsEl.firstChild);
+    runFailed = true;
   }
+  // Any card still waiting never reported back: stop the spinner and say so plainly.
+  mods.forEach(id => {
+    if (!finished.has(id) && modCards[id]) {
+      updateCard(modCards[id], 'error', runFailed
+        ? 'NO RESULT: the run did not complete (see the error at the top). This is NOT a negative result.'
+        : 'NO RESULT: this module did not report back. This is NOT a negative result.');
+    }
+  });
 
   const elapsed = ((Date.now() - t0) / 1000).toFixed(1);
   stats.lastTime = elapsed + 's';
   document.getElementById('sTime').textContent = elapsed + 's';
   localStorage.setItem('fivet_stats', JSON.stringify(stats));
-  setProgress(true, 100, `✓ COMPLETE - ${mods.length} modules in ${elapsed}s`);
+  setProgress(true, 100, runFailed ? 'RUN FAILED - see the error above' : `✓ COMPLETE - ${finished.size}/${mods.length} modules in ${elapsed}s`);
   setTimeout(() => setProgress(false), 3500);
 
   document.getElementById('runBtn').disabled = false;
@@ -661,7 +666,7 @@ function clearAll() {
     <div class="empty" id="emptyState">
       <div class="empty-icon">◎</div>
       <div class="empty-title">AWAITING TARGET</div>
-      <div class="empty-sub">21 OSINT modules running in parallel. All sources verified free.</div>
+      <div class="empty-sub">22 OSINT modules running in parallel. All sources verified free.</div>
       <div class="backend-cfg" id="backendCfg">
         <div class="cfg-label">BACKEND URL</div>
         <div class="cfg-row">
