@@ -143,7 +143,7 @@ select.idf{cursor:pointer;}
   <input id="pwUsername" type="text" placeholder="USERNAME" style="width:100%;background:#060a0f;border:1px solid #1a2a3a;border-radius:4px;padding:12px 14px;color:#c8d8e8;font-family:Share Tech Mono,monospace;font-size:14px;outline:none;text-align:center;letter-spacing:2px;" onkeydown="if(event.key==='Enter')document.getElementById('pwInput').focus()"/>
   <input id="pwInput" type="password" placeholder="PASSWORD" style="width:100%;background:#060a0f;border:1px solid #1a2a3a;border-radius:4px;padding:12px 14px;color:#c8d8e8;font-family:Share Tech Mono,monospace;font-size:14px;outline:none;text-align:center;letter-spacing:4px;" onkeydown="if(event.key==='Enter')checkPw()"/>
   <button onclick="checkPw()" style="width:100%;padding:12px;background:#00a896;color:#060a0f;border:none;border-radius:4px;font-family:Share Tech Mono,monospace;font-size:13px;font-weight:bold;letter-spacing:2px;cursor:pointer;">AUTHENTICATE</button>
-  <div id="pwErr" style="font-family:Share Tech Mono,monospace;font-size:11px;color:#ff3b3b;letter-spacing:1px;display:none;">&#9888; ACCESS DENIED — INVALID CODE</div>
+  <div id="pwErr" style="font-family:Share Tech Mono,monospace;font-size:11px;color:#ff3b3b;letter-spacing:1px;display:none;">&#9888; ACCESS DENIED - INVALID CODE</div>
 </div>
 </div>
 <div class="scanline"></div>
@@ -174,8 +174,8 @@ select.idf{cursor:pointer;}
         <div class="stat-grid">
           <div class="stat-box"><div class="stat-num" id="sQueries">0</div><div class="stat-lbl">Queries</div></div>
           <div class="stat-box"><div class="stat-num" id="sMods">0</div><div class="stat-lbl">Modules</div></div>
-          <div class="stat-box"><div class="stat-num" id="sFindings">0</div><div class="stat-lbl">Findings</div></div>
-          <div class="stat-box"><div class="stat-num" id="sTime">—</div><div class="stat-lbl">Last Run</div></div>
+          <div class="stat-box"><div class="stat-num" id="sFindings">0</div><div class="stat-lbl">Results</div></div>
+          <div class="stat-box"><div class="stat-num" id="sTime">-</div><div class="stat-lbl">Last Run</div></div>
         </div>
       </div>
     </aside>
@@ -189,7 +189,7 @@ select.idf{cursor:pointer;}
           <button class="clr-btn" onclick="clearAll()">CLR</button>
         </div>
         <div id="identifierRow" autocomplete="off" style="display:none;margin-top:8px;">
-          <div class="idf-grp">Name parts (optional — override quick-entry box; paternal = primary surname)</div>
+          <div class="idf-grp">Name parts (optional - override quick-entry box; paternal = primary surname)</div>
           <div class="idf-row">
             <input id="firstInput" class="idf" type="text" placeholder="First" autocomplete="off"/>
             <input id="middleInput" class="idf" type="text" placeholder="Middle" autocomplete="off"/>
@@ -208,7 +208,7 @@ select.idf{cursor:pointer;}
             <select id="stateInput" class="idf" title="State" autocomplete="off"><option value="">State…</option></select>
             <input id="dobInput" class="idf" type="text" placeholder="DOB: MM/DD/YYYY, MM/YYYY, or March 1987" autocomplete="off"/>
           </div>
-          <div class="idf-hint">DOB accepts full or partial dates — partials are kept exactly as typed and used as a “born …” filter hint.</div>
+          <div class="idf-hint">DOB accepts full or partial dates - partials are kept exactly as typed and used as a “born …” filter hint.</div>
           <div class="idf-row">
             <input id="ssnInput" class="idf" type="text" placeholder="SSN: XXX-XX-XXXX" maxlength="11" oninput="maskSSN(this)" autocomplete="off"/>
             <input id="olnInput" class="idf" type="text" placeholder="OLN / DL#" autocomplete="off"/>
@@ -220,7 +220,7 @@ select.idf{cursor:pointer;}
 <input id="usernameInput" class="idf" type="text" placeholder="Username / handle" autocomplete="off" name="subj-handle-id"/>
             <input id="employerInput" class="idf" type="text" placeholder="Employer (free text)" autocomplete="off"/>
           </div>
-          <div class="idf-hint">Username feeds the exact handle into social modules (skips name-guessed permutations). Employer is often known to the client/victim — describe it however they do.</div>
+          <div class="idf-hint">Username feeds the exact handle into social modules (skips name-guessed permutations). Employer is often known to the client/victim - describe it however they do.</div>
           <div class="idf-row">
             <button onclick="clearIdentifiers()" style="padding:6px 12px;background:transparent;border:1px solid var(--border);color:var(--dim);font-family:Share Tech Mono,monospace;font-size:9px;cursor:pointer;border-radius:3px;white-space:nowrap;" title="Clear all identifier fields">✕ CLR ID</button>
           </div>
@@ -273,8 +273,18 @@ let targetType = 'PERSON';
 let activeModIds = new Set();
 let running = false;
 let allResults = {};
-let history = JSON.parse(localStorage.getItem('fivet_history') || '[]');
-let stats = JSON.parse(localStorage.getItem('fivet_stats') || '{"queries":0,"findings":0}');
+// Search history names real people, so it lives in sessionStorage (cleared when the
+// tab closes) and never in localStorage on a shared or personal machine.
+let history = [];
+try { history = JSON.parse(sessionStorage.getItem('fivet_history') || '[]'); } catch (_) { history = []; }
+try { localStorage.removeItem('fivet_history'); localStorage.removeItem('fivet_audit'); } catch (_) {}
+let stats = { queries: 0, findings: 0 };
+try { stats = JSON.parse(localStorage.getItem('fivet_stats') || '{"queries":0,"findings":0}'); } catch (_) {}
+
+function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
 
 const TARGET_TYPES = ['PERSON','COMPANY','DOMAIN','IP','EMAIL','USERNAME','PHONE','PLATE','LOCATION'];
 const US_STATES = ['AL','AK','AZ','AR','CA','CO','CT','DE','DC','FL','GA','HI','ID','IL','IN','IA','KS','KY','LA','ME','MD','MA','MI','MN','MS','MO','MT','NE','NV','NH','NJ','NM','NY','NC','ND','OH','OK','OR','PA','RI','SC','SD','TN','TX','UT','VT','VA','WA','WV','WI','WY'];
@@ -289,7 +299,7 @@ function populateStates() {
   });
 }
 
-// ── Module definitions — all paywall tools removed, all sources verified free ──
+// ── Module definitions - all paywall tools removed, all sources verified free ──
 const ALL_MODULES = [
   // PERSON
   { id:'people',            name:'People Search',           tag:'PEOP',  types:['PERSON'] },
@@ -320,7 +330,7 @@ const ALL_MODULES = [
   { id:'geoip',             name:'GeoIP Location',          tag:'GEOIP', types:['IP','DOMAIN'] },
   { id:'shodan',            name:'Shodan',                  tag:'SHDN',  types:['IP','DOMAIN'] },
   { id:'virustotal',        name:'VirusTotal',              tag:'VT',    types:['DOMAIN','IP','EMAIL'] },
-  // DORKS — available all types, never auto-selected
+  // DORKS - available all types, never auto-selected
   { id:'dorks',             name:'Google Dorks',            tag:'DORK',  types:['PERSON','COMPANY','DOMAIN','IP','EMAIL','USERNAME','PHONE','PLATE','LOCATION'] },
 ];
 
@@ -397,7 +407,12 @@ async function testBackend(silent) {
   try {
     statusEl.style.color = 'var(--warn)';
     statusEl.textContent = '⬤ BACKEND: TESTING…';
-    const res = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(8000) });
+    // Free Render instances sleep and take up to about a minute to wake.
+    const wakeTimer = setTimeout(() => { statusEl.textContent = '⬤ BACKEND: WAKING UP (up to 60s)…'; }, 6000);
+    let res;
+    try {
+      res = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(65000) });
+    } finally { clearTimeout(wakeTimer); }
     const data = await res.json();
     statusEl.style.color = 'var(--accent3)';
     statusEl.textContent = '⬤ BACKEND: CONNECTED';
@@ -406,7 +421,7 @@ async function testBackend(silent) {
   } catch(e) {
     statusEl.style.color = 'var(--danger)';
     statusEl.textContent = '⬤ BACKEND: OFFLINE';
-    if (!silent) showCfgMsg(`Cannot reach backend: ${e.message}`, 'err');
+    if (!silent) showCfgMsg(`Cannot reach backend: ${e.message}. If it was idle it may still be waking up; try again in a minute.`, 'err');
   }
 }
 
@@ -459,7 +474,9 @@ async function runInvestigation() {
 
   try {
     const dob = document.getElementById('dobInput')?.value.trim() || '';
-    const ssn = document.getElementById('ssnInput')?.value.trim() || '';
+    // The server only ever displays the first three digits, so never transmit the rest.
+    const ssnRaw = (document.getElementById('ssnInput')?.dataset.raw || '').trim();
+    const ssn = ssnRaw ? (ssnRaw.substring(0, 3) + '-**-****') : '';
     const oln = document.getElementById('olnInput')?.value.trim() || '';
     const first = document.getElementById('firstInput')?.value.trim() || '';
     const middle = document.getElementById('middleInput')?.value.trim() || '';
@@ -479,12 +496,12 @@ async function runInvestigation() {
       body: JSON.stringify(body)
     });
     if (res.status === 401) {
-      // Token missing or expired — clear auth state and force re-login.
+      // Token missing or expired - clear auth state and force re-login.
       authToken = null;
       currentUser = null;
       sessionStorage.removeItem('fivet_auth');
       document.getElementById('lockscreen').style.display = 'flex';
-      throw new Error('Session expired — please log in again.');
+      throw new Error('Session expired - please log in again.');
     }
     if (!res.ok) {
       let msg = `Investigation request failed (HTTP ${res.status}).`;
@@ -495,27 +512,77 @@ async function runInvestigation() {
     if (!job_id) throw new Error('No job ID returned by server.');
 
     let done = 0;
+    const finished = new Set();
+    const markFinished = (id) => {
+      if (id && !finished.has(id)) {
+        finished.add(id);
+        done++;
+        setProgress(true, Math.round(done / mods.length * 100), `${done}/${mods.length} MODULES COMPLETE`);
+      }
+    };
+    let streamEnded = false;
     await new Promise((resolve, reject) => {
-      const es = new EventSource(`${BACKEND}/api/stream/${job_id}`);
+      // The token travels as a query parameter because EventSource cannot set headers.
+      const es = new EventSource(`${BACKEND}/api/stream/${encodeURIComponent(job_id)}?token=${encodeURIComponent(authToken || '')}`);
+      let errorCount = 0;
+      const hardStop = setTimeout(() => { es.close(); resolve(); }, 170000);
+      const finish = (fn, arg) => { clearTimeout(hardStop); es.close(); fn(arg); };
       es.onmessage = (e) => {
+        errorCount = 0;
         const event = JSON.parse(e.data);
+        const d = event.data || {};
         if (event.type === 'module_start') {
-          updateCard(modCards[event.data.module], 'running');
+          updateCard(modCards[d.module], 'running');
         } else if (event.type === 'module_done') {
-          updateCard(modCards[event.data.module], 'done', event.data.result);
-          allResults[event.data.module] = event.data.result;
-          stats.findings++;
-          updateStats();
-          done++;
-          setProgress(true, Math.round(done / mods.length * 100), `${done}/${mods.length} MODULES COMPLETE`);
+          updateCard(modCards[d.module], 'done', d.result);
+          allResults[d.module] = d.result;
+          if (d.result && !/^\s*$/.test(d.result)) { stats.findings++; updateStats(); }
+          markFinished(d.module);
+        } else if (event.type === 'module_error') {
+          updateCard(modCards[d.module], 'error', d.message);
+          allResults[d.module] = 'MODULE ERROR: ' + (d.message || 'unknown') + ' (NOT a negative result)';
+          markFinished(d.module);
         } else if (event.type === 'done') {
-          es.close(); resolve();
+          streamEnded = true;
+          finish(resolve);
         } else if (event.type === 'error') {
-          es.close(); reject(new Error(event.data.message));
+          finish(reject, new Error(d.message));
         }
       };
-      es.onerror = () => { es.close(); resolve(); };
-      setTimeout(() => { es.close(); resolve(); }, 150000);
+      // The browser reconnects by itself and resumes from the last event it saw.
+      // Only give up after repeated failures, and say so instead of faking success.
+      es.onerror = async () => {
+        // readyState 2 means the server refused the stream outright (no retry will
+        // happen), so fail now with the reason instead of waiting on a dead line.
+        if (es.readyState === 2) {
+          clearTimeout(hardStop);
+          let why = 'The server refused the results stream.';
+          try {
+            const ac = new AbortController();
+            const probe = await fetch(`${BACKEND}/api/stream/${encodeURIComponent(job_id)}?token=${encodeURIComponent(authToken || '')}`, { signal: ac.signal });
+            const code = probe.status; ac.abort();
+            if (code === 401) why = 'Your login was not accepted for the results stream (HTTP 401). Log out, log back in, and run it again.';
+            else if (code === 403) why = 'This account is not allowed to read that job (HTTP 403).';
+            else if (code === 404) why = 'The server lost the job (HTTP 404). It may have restarted. Run it again.';
+            else why = `The results stream failed (HTTP ${code}).`;
+          } catch (_) { why = 'The results stream could not be reached. The server may be restarting. Try again in a minute.'; }
+          reject(new Error(why));
+          return;
+        }
+        errorCount++;
+        if (errorCount >= 6) {
+          clearTimeout(hardStop); es.close();
+          reject(new Error('Lost the connection to the server before the run finished. Results shown are partial. Run it again.'));
+        }
+      };
+    });
+    // Any card still waiting never reported back: say so plainly.
+    mods.forEach(id => {
+      if (!finished.has(id) && modCards[id]) {
+        updateCard(modCards[id], 'error', streamEnded
+          ? 'NO RESULT: this module did not report back. This is NOT a negative result.'
+          : 'NO RESULT: the connection ended before this module reported. This is NOT a negative result.');
+      }
     });
   } catch (e) {
     const errCard = document.createElement('div');
@@ -528,7 +595,7 @@ async function runInvestigation() {
   stats.lastTime = elapsed + 's';
   document.getElementById('sTime').textContent = elapsed + 's';
   localStorage.setItem('fivet_stats', JSON.stringify(stats));
-  setProgress(true, 100, `✓ COMPLETE — ${mods.length} modules in ${elapsed}s`);
+  setProgress(true, 100, `✓ COMPLETE - ${mods.length} modules in ${elapsed}s`);
   setTimeout(() => setProgress(false), 3500);
 
   document.getElementById('runBtn').disabled = false;
@@ -544,8 +611,8 @@ function createCard(id, name, tag) {
   el.id = `card-${id}`;
   el.innerHTML = `
     <div class="card-hdr" onclick="toggleCard('${id}')">
-      <span class="card-badge">${tag}</span>
-      <span class="card-title">${name}</span>
+      <span class="card-badge">${escapeHtml(tag)}</span>
+      <span class="card-title">${escapeHtml(name)}</span>
       <span class="card-status running" id="cs-${id}"><span class="spinner"></span> PENDING</span>
       <span class="card-toggle open" id="ct-${id}">▼</span>
     </div>
@@ -568,7 +635,7 @@ function updateCard(cardEl, state, content) {
     statusEl.innerHTML = '✓ DONE';
     document.getElementById(`cc-${id}`).textContent = content || 'No results.';
   } else if (state === 'error') {
-    statusEl.innerHTML = '✗ ERROR';
+    statusEl.innerHTML = '✗ NO RESULT';
     document.getElementById(`cc-${id}`).textContent = content || 'Module failed.';
   }
 }
@@ -598,12 +665,14 @@ function clearAll() {
       <div class="backend-cfg" id="backendCfg">
         <div class="cfg-label">BACKEND URL</div>
         <div class="cfg-row">
-          <input id="backendUrl" type="text" value="${BACKEND}"/>
+          <input id="backendUrl" type="text" value="${escapeHtml(BACKEND)}"/>
           <button class="cfg-btn" onclick="testBackend()">TEST</button>
         </div>
         <div id="cfgMsg" style="font-family:Share Tech Mono,monospace;font-size:10px;color:var(--dim);margin-top:8px;"></div>
       </div>
     </div>`;
+  const cfgBox = document.getElementById('backendCfg');
+  if (cfgBox) cfgBox.style.display = isAdmin ? 'block' : 'none';
   setProgress(false);
   document.getElementById('expBtn').disabled = true;
   document.getElementById('aiBtn').disabled = true;
@@ -612,7 +681,7 @@ function clearAll() {
 
 function addHistory(q) {
   history = [q, ...history.filter(x => x !== q)].slice(0, 10);
-  localStorage.setItem('fivet_history', JSON.stringify(history));
+  try { sessionStorage.setItem('fivet_history', JSON.stringify(history)); } catch (_) {}
   renderHistory();
 }
 
@@ -622,9 +691,15 @@ function renderHistory() {
     el.innerHTML = '<div style="font-family:Share Tech Mono,monospace;font-size:10px;color:var(--dim);">No searches yet</div>';
     return;
   }
-  el.innerHTML = history.map(h =>
-    `<div class="history-item" onclick="document.getElementById('searchInput').value='${h.replace(/'/g,"\\'")}';">${h}</div>`
-  ).join('');
+  // Built with DOM calls so a name containing quotes or markup can never run as code.
+  el.textContent = '';
+  history.forEach(h => {
+    const d = document.createElement('div');
+    d.className = 'history-item';
+    d.textContent = h;
+    d.addEventListener('click', () => { document.getElementById('searchInput').value = h; });
+    el.appendChild(d);
+  });
 }
 
 function updateStats() {
@@ -662,7 +737,7 @@ function exportReport() {
   });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([r], { type: 'text/plain' }));
-  a.download = `fivet_${target.replace(/\s+/g,'_')}.txt`;
+  a.download = `fivet_${target.replace(/[^A-Za-z0-9_-]+/g,'_').replace(/^_+|_+$/g,'').slice(0,60) || 'report'}.txt`;
   a.click();
 }
 
@@ -670,14 +745,29 @@ function analyzeWithAI() {
   const target = document.getElementById('searchInput').value.trim();
   if (!Object.keys(allResults).length) return;
 
+  // Search-link lists add length but no facts, so drop bare URL lines and their
+  // label lines before building the prompt.
+  const compact = (text) => {
+    const lines = String(text || '').split('\n');
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i];
+      if (/^\s*https?:\/\/\S+\s*$/.test(ln)) {
+        if (out.length && /^\[.*\]\s*$/.test(out[out.length - 1].trim())) out.pop();
+        continue;
+      }
+      out.push(ln);
+    }
+    return out.join('\n').replace(/\n{3,}/g, '\n\n');
+  };
   let resultsSummary = '';
   Object.entries(allResults).forEach(([mod, content]) => {
-    resultsSummary += `\n\n=== ${mod.toUpperCase()} ===\n${content}`;
+    resultsSummary += `\n\n=== ${mod.toUpperCase()} ===\n${compact(content)}`;
   });
 
   const identifiers = personFieldLines().join(' | ');
 
-  const prompt = `You are an OSINT analyst for the investigations team at Parnall Law Firm, a plaintiff's personal injury firm in Albuquerque, New Mexico. The users are investigators Rick Anglada, T. Lopez, and C. McPherson. Your output goes into a case file and may be relied on by attorneys. Accuracy matters more than completeness. A short, honest answer is better than a full, speculative one.
+  const prompt = `You are an OSINT analyst for the investigations team at Parnall Law Firm, a plaintiff's personal injury firm in Albuquerque, New Mexico. The user is ${currentUser && currentUser.name ? currentUser.name : 'an investigator on the team'}. Your output goes into a case file and may be relied on by attorneys. Accuracy matters more than completeness. A short, honest answer is better than a full, speculative one.
 
 Analyze the following FIVE T OSINT investigation results for: ${target}
 Target Type: ${targetType}
@@ -711,8 +801,20 @@ Format: plain text. No em dashes, no emojis, no filler.
 INVESTIGATION RESULTS:
 ${resultsSummary}`;
 
-  const encoded = encodeURIComponent(prompt);
-  window.open(`https://claude.ai/new?q=${encoded}`, '_blank');
+  // A full report in a URL query is cut off by browsers and servers, so copy the
+  // prompt to the clipboard and open a blank chat to paste it into.
+  const opened = window.open('https://claude.ai/new', '_blank');
+  const done = () => alert('The analysis prompt and results are copied. Paste them into the new Claude chat (Ctrl+V).');
+  const fallback = () => {
+    const ta = document.createElement('textarea');
+    ta.value = prompt; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); done(); } catch (_) { alert('Could not copy automatically. Use EXPORT, then paste the file contents into Claude.'); }
+    ta.remove();
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(prompt).then(done, fallback);
+  } else { fallback(); }
+  return opened;
 }
 
 document.getElementById('searchInput').addEventListener('keydown', e => {
@@ -752,26 +854,13 @@ function showIdentifierRow() {
 </script>
 
 <script>
-// ── Authentication — passwords stored in Render env vars, NOT here ────────────
+// ── Authentication - passwords stored in Render env vars, NOT here ────────────
 let currentUser = null;
 let isAdmin = false;
-let auditLog = JSON.parse(localStorage.getItem('fivet_audit') || '[]');
-let failedLogins = {};
 
 async function checkPw() {
   const username = document.getElementById('pwUsername').value.trim().toLowerCase();
   const password = document.getElementById('pwInput').value;
-  const now = new Date().toISOString();
-
-  if (failedLogins[username] && failedLogins[username].count >= 5) {
-    const diff = (new Date() - new Date(failedLogins[username].lastAttempt)) / 1000 / 60;
-    if (diff < 30) {
-      showPwErr(`Account locked. Try again in ${Math.ceil(30-diff)} minutes.`);
-      return;
-    } else {
-      failedLogins[username] = { count: 0 };
-    }
-  }
 
   try {
     const res = await fetch(`${BACKEND}/api/auth/login`, {
@@ -779,27 +868,25 @@ async function checkPw() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, password })
     });
-    const data = await res.json();
+    let data = {};
+    try { data = await res.json(); } catch (_) {}
 
     if (data.success) {
       authToken = data.token;
       currentUser = { username, role: data.role, name: data.name, token: data.token };
       isAdmin = data.role === 'admin';
-      failedLogins[username] = { count: 0 };
       sessionStorage.setItem('fivet_auth', JSON.stringify(currentUser));
       document.getElementById('lockscreen').style.display = 'none';
-      logAudit(username, 'LOGIN_SUCCESS', `User ${data.name} logged in`);
       updateUserDisplay();
       init();
     } else {
-      if (!failedLogins[username]) failedLogins[username] = { count: 0 };
-      failedLogins[username].count++;
-      failedLogins[username].lastAttempt = now;
-      showPwErr(`⚠ Invalid credentials (${failedLogins[username].count}/5 attempts)`);
+      // Show what the server actually said (wrong password vs locked out vs error).
+      const why = data.error || (res.status === 429 ? 'Too many attempts. Try again later.' : 'Invalid credentials');
+      showPwErr(`⚠ ${why}`);
       document.getElementById('pwInput').value = '';
     }
   } catch(e) {
-    showPwErr('⚠ Cannot reach backend — check connection');
+    showPwErr('⚠ Cannot reach the server. If it was idle it can take up to a minute to wake; try again shortly.');
   }
 }
 
@@ -807,15 +894,12 @@ function showPwErr(msg) {
   const err = document.getElementById('pwErr');
   err.textContent = msg;
   err.style.display = 'block';
-  setTimeout(() => err.style.display = 'none', 4000);
+  setTimeout(() => err.style.display = 'none', 8000);
 }
 
-function logAudit(username, action, detail, target) {
-  const entry = { timestamp: new Date().toISOString(), username, action, detail: detail||'', target: target||'', ip: 'client-side' };
-  auditLog.unshift(entry);
-  if (auditLog.length > 1000) auditLog = auditLog.slice(0, 1000);
-  localStorage.setItem('fivet_audit', JSON.stringify(auditLog));
-}
+// The authoritative audit trail is written by the server. Nothing about targets is
+// stored in the browser.
+function logAudit() {}
 
 function updateUserDisplay() {
   if (currentUser) {
@@ -844,6 +928,7 @@ async function logout() {
 async function showAuditLog() {
   if (!isAdmin) return;
   const win = window.open('', '_blank');
+  if (!win) { alert('Allow pop-ups to view the audit log.'); return; }
   win.document.write('<html><head><title>FIVE T Audit Log</title>');
   win.document.write('<style>body{background:#060a0f;color:#c8d8e8;font-family:monospace;padding:20px;}h1{color:#00a896;letter-spacing:3px;}table{width:100%;border-collapse:collapse;}th{background:#0b1118;color:#00a896;padding:8px;text-align:left;font-size:11px;position:sticky;top:0;}td{padding:6px 8px;font-size:11px;border-bottom:1px solid #1a2a3a;}.login{color:#39ff14}.logout{color:#4a6070}.search{color:#ffb300}.failed{color:#ff3b3b}.filterbar{margin-bottom:12px;display:flex;gap:8px;}.filterbar input,.filterbar select{background:#0b1118;border:1px solid #1a2a3a;color:#c8d8e8;padding:6px 10px;font-family:monospace;font-size:11px;}</style></head><body>');
   win.document.write('<h1>◎ FIVE T // AUDIT LOG</h1>');
@@ -879,8 +964,10 @@ async function showAuditLog() {
     };
     function renderRows(entries) {
       const cls = (action) => action.includes('SUCCESS') ? 'login' : action === 'LOGOUT' ? 'logout' : action === 'SEARCH' ? 'search' : 'failed';
+      const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+        ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
       tbody.innerHTML = entries.map(e =>
-        `<tr><td>${e.timestamp}</td><td>${e.name || e.username}</td><td class="${cls(e.action)}">${e.action}</td><td>${e.detail||''}</td><td>${e.target||''}</td><td>${e.ip||''}</td></tr>`
+        `<tr><td>${esc(e.timestamp)}</td><td>${esc(e.name || e.username)}</td><td class="${cls(String(e.action || ''))}">${esc(e.action)}</td><td>${esc(e.detail)}</td><td>${esc(e.target)}</td><td>${esc(e.ip)}</td></tr>`
       ).join('');
     }
     renderRows(data.entries);
