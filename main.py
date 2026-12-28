@@ -9,7 +9,7 @@ from flask_cors import CORS
 import subprocess, threading, json, os, time, queue, socket, re
 import ipaddress, unicodedata, importlib.util
 import urllib.request, urllib.parse, urllib.error
-import tempfile, shutil
+import tempfile, shutil, random
 from datetime import datetime
 
 app = Flask(__name__)
@@ -420,28 +420,210 @@ def nhtsa_decode_vin(vin):
 
 
 # ── Username / email scanners (honest about what ran) ─────────────────────────
+SHERLOCK_LIVE_LIST_URL = ("https://raw.githubusercontent.com/sherlock-project/sherlock/master/"
+                          "sherlock_project/resources/data.json")
+
+# Pass 1: the sites most useful for locating a person in the US. These are Sherlock's own
+# site names (matched without regard to upper/lower case). Any name missing from the list
+# in use is reported on the card as NOT checked.
+SHERLOCK_PRIORITY = [
+    # social
+    "Instagram", "Twitter", "TikTok", "Snapchat", "Reddit", "Pinterest", "LinkedIn", "YouTube",
+    "Twitch", "tumblr", "threads", "Bluesky", "Telegram", "Discord", "Kik", "Myspace", "Flickr",
+    "Gab", "VK", "Kick",
+    # payment and creator pages
+    "Venmo", "CashApp", "Patreon", "Gumroad", "BuyMeACoffee", "Linktree",
+    # marketplace
+    "Poshmark", "Grailed",
+    # gaming
+    "Steam Community (User)", "Xbox Gamertag", "Roblox", "Minecraft", "PSNProfiles.com",
+    "Chess", "Lichess",
+    # profile and forum sites
+    "Gravatar", "GitHub", "Imgur", "Medium", "SoundCloud", "Spotify", "Vimeo", "Strava",
+]
+SHERLOCK_SITE_TIMEOUT = 8          # seconds to wait per site
+
+
+def _sherlock_list_ok(d):
+    """True when a downloaded site list has the shape Sherlock needs."""
+    if not isinstance(d, dict):
+        return False
+    sites = {k: v for k, v in d.items() if k != "$schema"}
+    return len(sites) >= 100 and all(
+        isinstance(v, dict) and isinstance(v.get("url"), str) and "errorType" in v
+        for v in sites.values())
+
+
+def _sherlock_site_lists():
+    """Candidate site lists in order of preference: the live list from GitHub, then the
+    list bundled with the installed Sherlock. Returns (candidates, notes) where each
+    candidate is (source, sites) and notes explains why a list was not usable."""
+    cands, notes = [], {}
+    try:
+        d = http_get_json(SHERLOCK_LIVE_LIST_URL, timeout=15)
+        if _sherlock_list_ok(d):
+            cands.append(("live", d))
+        else:
+            notes["live"] = "the downloaded file did not look like a site list"
+    except Exception as e:
+        notes["live"] = short_err(e)
+    try:
+        spec = importlib.util.find_spec("sherlock_project")
+        folder = list(spec.submodule_search_locations)[0]
+        with open(os.path.join(folder, "resources", "data.json"), encoding="utf-8") as f:
+            d = json.load(f)
+        if _sherlock_list_ok(d):
+            cands.append(("bundled", d))
+        else:
+            notes["bundled"] = "the bundled file did not look like a site list"
+    except Exception as e:
+        notes["bundled"] = short_err(e) if isinstance(e, HTTPFetchError) else (str(e) or type(e).__name__)
+    return cands, notes
+
+
+def _split_sherlock_sites(sites):
+    """Returns (priority_sites, other_sites_in_random_order, missing_priority_names).
+    Adult sites are left out of both passes."""
+    clean = {k: v for k, v in sites.items() if k != "$schema" and not v.get("isNSFW")}
+    by_lower = {k.lower(): k for k in clean}
+    pass1, missing = {}, []
+    for name in SHERLOCK_PRIORITY:
+        key = by_lower.get(name.lower())
+        if key:
+            pass1[key] = clean[key]
+        else:
+            missing.append(name)
+    rest = [(k, v) for k, v in clean.items() if k not in pass1]
+    random.shuffle(rest)
+    return pass1, dict(rest), missing
+
+
+def _sherlock_run(cmd, target, ordered_sites, tmp, budget):
+    """Run ONE Sherlock process over the sites in the given order (priority sites first,
+    then the rest in random order). One process, because every Sherlock start costs
+    about 10 seconds (imports plus an update check on GitHub). Sherlock prints its
+    results in list order, so the priority sites come out first."""
+    path = os.path.join(tmp, "sites.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(ordered_sites, f)
+    so, se, rc = run_cmd(cmd + [target, "--json", path, "--timeout", str(SHERLOCK_SITE_TIMEOUT),
+                                "--print-all", "--no-color", "--folderoutput", tmp], timeout=budget)
+    seen = {}   # site name -> ("found", line) | ("notfound", "") | ("error", reason)
+    for line in strip_ansi(so).splitlines():
+        line = line.strip()
+        if line.startswith("[+] "):
+            seen[line[4:].partition(": ")[0].strip()] = ("found", line)
+        elif line.startswith("[-] "):
+            name, _, msg = line[4:].partition(": ")
+            msg = msg.strip()
+            seen[name.strip()] = ("notfound", "") if msg.startswith("Not Found") else ("error", msg or "no answer")
+    err_text = (strip_ansi(se) or strip_ansi(so)).strip().splitlines()
+    return {"seen": seen, "timed_out": se == "Timed out", "rc": rc,
+            "reason": (err_text[-1][:200] if err_text else f"exit code {rc}")}
+
+
+def _sherlock_pass_view(run, names):
+    """The slice of a run that belongs to one pass (a set of site names)."""
+    found, errors, notfound = [], [], 0
+    for n in names:
+        st = run["seen"].get(n)
+        if not st:
+            continue
+        if st[0] == "found":
+            found.append(st[1])
+        elif st[0] == "error":
+            errors.append((n, st[1]))
+        else:
+            notfound += 1
+    return {"found": found, "errors": errors, "total": len(names),
+            "checked": len(found) + len(errors) + notfound}
+
+
+def _sherlock_label(title, v, run, budget, extra=None):
+    head = f"[SHERLOCK {title}]"
+    unreached = ""
+    if v["errors"]:
+        shown = ", ".join(n for n, _ in v["errors"][:12])
+        more = f" and {len(v['errors']) - 12} more" if len(v["errors"]) > 12 else ""
+        unreached = (f" Could not check {len(v['errors'])} (timeout, blocked or error): {shown}{more}. "
+                     "These are NOT negative results.")
+    left = v["total"] - v["checked"]
+    hits = f"Found {len(v['found'])} possible account(s) (existence only; confirm each by hand)."
+    out = []
+    if left == 0:
+        out.append(f"{head} COMPLETE. Checked {v['checked']} of {v['total']} sites. {hits} "
+                   f"Sites that block bots are missed, so no result is not proof of absence.{unreached}")
+    elif v["checked"] == 0 and not run["timed_out"]:
+        out.append(f"{head} FAILED: {run['reason']}. All {v['total']} sites were NOT checked. NOT a negative result.")
+    elif v["checked"] == 0:
+        out.append(f"{head} NOT STARTED: time ran out before this pass began. All {v['total']} sites were "
+                   "NOT checked. NOT a negative result.")
+    elif run["timed_out"]:
+        out.append(f"{head} PARTIAL. Checked {v['checked']} of {v['total']} sites before the {budget}s limit; "
+                   f"{left} sites were NOT checked. NOT a negative result. {hits}{unreached}")
+    else:
+        out.append(f"{head} INCOMPLETE. Sherlock stopped after {v['checked']} of {v['total']} sites "
+                   f"({run['reason']}); {left} sites were NOT checked. NOT a negative result. {hits}{unreached}")
+    out.extend(v["found"])
+    if extra:
+        out.append(extra)
+    return out
+
+
 def _sherlock_lines(target, cmd, budget):
+    """Priority sites first (pass 1), then every other site in random order (pass 2),
+    all in one Sherlock run limited to `budget` seconds. Each pass is labelled with
+    exactly what was and was not checked."""
     out = []
     tmp = tempfile.mkdtemp(prefix="fivet_sh_")
     try:
-        so, se, rc = run_cmd(cmd + [target, "--timeout", "8", "--folderoutput", tmp], timeout=budget)
+        cands, notes = _sherlock_site_lists()
+        if not cands:
+            out.append("[SHERLOCK] FAILED: no site list available (live list: "
+                       f"{notes.get('live', 'n/a')}; bundled list: {notes.get('bundled', 'n/a')}). "
+                       "NOT a negative result.")
+            out.append("")
+            return out
+        run = used = fell_back_why = None
+        for i, (source, sites) in enumerate(cands):
+            pass1, rest, missing = _split_sherlock_sites(sites)
+            if not pass1:
+                fell_back_why = "no priority site was found in the list"
+                continue
+            ordered = dict(pass1)
+            ordered.update(rest)
+            run = _sherlock_run(cmd, target, ordered, tmp, budget)
+            used = (source, len(ordered), missing, set(pass1), set(rest))
+            if not run["seen"] and not run["timed_out"] and i + 1 < len(cands):
+                fell_back_why = f"Sherlock could not use the {source} list ({run['reason']})"
+                continue
+            break
+        if run is None:
+            out.append("[SHERLOCK] FAILED: no usable site list. NOT a negative result.")
+            out.append("")
+            return out
+        source, n_sites, missing, names1, names2 = used
+        if source == "live":
+            out.append(f"[SHERLOCK SITE LIST] live list from GitHub, {n_sites} sites. Adult sites are left out.")
+        else:
+            why = ("the live list could not be used: " + notes["live"]) if notes.get("live") \
+                else (fell_back_why or "unknown reason")
+            out.append(f"[SHERLOCK SITE LIST] BUNDLED list, {n_sites} sites (older than the live list, so "
+                       f"newer sites are missing). Why: {why}. Adult sites are left out.")
+        if missing:
+            out.append("[SHERLOCK] Priority sites not in this list, so NOT checked: " + ", ".join(missing) + ".")
+        out.append("")
+        out.extend(_sherlock_label(f"PASS 1: priority sites ({len(names1)})",
+                                   _sherlock_pass_view(run, names1), run, budget))
+        out.append("")
+        if names2:
+            out.extend(_sherlock_label(f"PASS 2: all other sites ({len(names2)})",
+                                       _sherlock_pass_view(run, names2), run, budget,
+                                       extra="Sites are checked in random order. Running again may check "
+                                             "sites missed this time."))
+            out.append("")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    found = [l.strip() for l in strip_ansi(so).splitlines() if l.strip().startswith("[+]")]
-    timed_out = (se == "Timed out")
-    if timed_out:
-        out.append(f"[SHERLOCK] TIMED OUT after {budget}s. {len(found)} account(s) found before the cutoff; "
-                   "the remaining sites were NOT checked. NOT a negative result.")
-        out.extend(found)
-    elif found:
-        out.append(f"[SHERLOCK] {len(found)} possible account(s). Existence only; confirm each by hand.")
-        out.extend(found)
-    elif rc == 0:
-        out.append("[SHERLOCK] ran and found nothing. Sites that block bots are missed, so this is not proof of absence.")
-    else:
-        err = (strip_ansi(se) or strip_ansi(so)).strip().splitlines()
-        out.append("[SHERLOCK] FAILED: " + (err[-1][:200] if err else f"exit code {rc}") + ". NOT a negative result.")
-    out.append("")
     return out
 
 
@@ -2028,7 +2210,7 @@ def module_social_footprint(target, job_id, dob="", ssn="", oln="", extra=None):
         ("Social Catfish (PAID for results)",   f"https://socialcatfish.com/search/?q={name_plus}"),
         ("Sowsearch (FB Deep)",           f"https://sowsearch.info/search?q={name_plus}"),
         ("Boardreader (forums)",          f"https://boardreader.com/s/{name_plus}.html"),
-        ("WhatsMyName (usernames)",       f"https://whatsmyname.app/?q={handle_for_tools}"),
+        ("WhatsMyName web interface (OSINT Combine)", f"https://whatsmyname.app/?q={handle_for_tools}"),
         ("IDCrawl (social+records)",      idcrawl_sf),
         ("Epieos (limited free)",         f"https://epieos.com/?q={name_plus}&t=name"),
     ]
@@ -2618,8 +2800,7 @@ def module_username_search(target, job_id, dob="", ssn="", oln="", extra=None):
     lines.append("=" * 50)
     lines.append("")
     sites = [
-        ("WhatsMyName ★ 732 platforms, no install",  f"https://whatsmyname.app/?q={target}"),
-        ("WhatsMyName.io (official)",                f"https://whatsmyname.io/?q={target}"),
+        ("WhatsMyName web interface (OSINT Combine), no install", f"https://whatsmyname.app/?q={target}"),
         ("Sherlock Online ★ browser-based",          f"https://sherlock-osint.com/?username={target}"),
         ("Forensic OSINT Username Search",           f"https://www.forensicosint.com/free-tools/username-search?username={target}"),
         ("IDCrawl ★ FREE",                           f"https://www.idcrawl.com/{target}"),
@@ -2665,6 +2846,30 @@ def module_username_search(target, job_id, dob="", ssn="", oln="", extra=None):
         ("Gravatar",       f"https://gravatar.com/{target}"),
     ]
     for name, url in platforms:
+        lines.append(f"[{name}]")
+        lines.append(f"  {url}")
+        lines.append("")
+
+    lines.append("=" * 50)
+    lines.append("NOT CHECKED BY THE SCANNER - OPEN BY HAND")
+    lines.append("=" * 50)
+    lines.append("Sherlock has no check for these sites. Some need a login to show anything, and a page")
+    lines.append("that loads is not proof the account belongs to your subject.")
+    lines.append("")
+    q = urllib.parse.quote(target, safe="")
+    by_hand = [
+        ("Facebook (profile address)",   f"https://www.facebook.com/{q}"),
+        ("PayPal.me",                    f"https://www.paypal.me/{q}"),
+        ("eBay (seller page)",           f"https://www.ebay.com/usr/{q}"),
+        ("Etsy (member page)",           f"https://www.etsy.com/people/{q}"),
+        ("Tinder (web profile, if public)", f"https://tinder.com/@{q}"),
+        ("Quora (profile)",              f"https://www.quora.com/profile/{q}"),
+        ("Mercari (search the name on the site)",   f"https://www.google.com/search?q=site%3Amercari.com+%22{q}%22"),
+        ("OfferUp (search the name on the site)",   f"https://www.google.com/search?q=site%3Aofferup.com+%22{q}%22"),
+        ("Craigslist (search the name on the site)", f"https://www.google.com/search?q=site%3Acraigslist.org+%22{q}%22"),
+        ("Nextdoor (search the name on the site)",  f"https://www.google.com/search?q=site%3Anextdoor.com+%22{q}%22"),
+    ]
+    for name, url in by_hand:
         lines.append(f"[{name}]")
         lines.append(f"  {url}")
         lines.append("")
