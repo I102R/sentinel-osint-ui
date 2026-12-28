@@ -3,3 +3,4 @@ flask-cors==4.0.1
 gunicorn==21.2.0
 sherlock-project==0.15.0
 holehe==1.61
+ExifRead==3.5.1

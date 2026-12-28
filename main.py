@@ -2195,6 +2195,94 @@ def module_hit_and_run(target, job_id, dob="", ssn="", oln="", extra=None):
 # MODULE: PHOTO FORENSICS
 # ══════════════════════════════════════════════════════════════════════════════
 
+# ── Pure-Python EXIF reader (works without the exiftool binary) ──────────────
+def _exif_gps_decimal(tags):
+    """Return (lat, lon) as signed decimal degrees from ExifRead GPS tags, or None."""
+    try:
+        def to_deg(tag):
+            d, m, sec = [float(v.num) / float(v.den) if v.den else 0.0 for v in tag.values[:3]]
+            return d + m / 60.0 + sec / 3600.0
+        lat = to_deg(tags["GPS GPSLatitude"])
+        lon = to_deg(tags["GPS GPSLongitude"])
+        if str(tags["GPS GPSLatitudeRef"]).strip().upper().startswith("S"):
+            lat = -lat
+        if str(tags["GPS GPSLongitudeRef"]).strip().upper().startswith("W"):
+            lon = -lon
+        return lat, lon
+    except Exception:
+        return None
+
+
+def read_exif_summary(img_bytes):
+    """Read EXIF with ExifRead. Returns (state, lines):
+    state "ok"      - EXIF found, lines hold the summary
+    state "none"    - file parsed but carries no EXIF
+    state "unavailable" - ExifRead missing or could not parse; caller falls back."""
+    try:
+        import io
+        import exifread
+    except Exception:
+        return "unavailable", []
+    try:
+        tags = exifread.process_file(io.BytesIO(img_bytes), details=False)
+    except Exception as e:
+        log_err("ExifRead parse", e)
+        tags = None
+        # HEIC/HEIF (iPhone): if ExifRead's container parser rejects the file,
+        # find the embedded EXIF (a plain TIFF block after "Exif\0\0") and read that.
+        if img_bytes[4:12] in (b"ftypheic", b"ftypheix", b"ftypmif1", b"ftyphevc", b"ftypmsf1"):
+            pos = img_bytes.find(b"Exif\x00\x00")
+            while pos != -1 and tags is None:
+                tiff = img_bytes[pos + 6:pos + 10]
+                if tiff in (b"MM\x00*", b"II*\x00"):
+                    try:
+                        tags = exifread.process_file(io.BytesIO(img_bytes[pos + 6:]), details=False)
+                    except Exception as e2:
+                        log_err("ExifRead HEIC fallback", e2)
+                pos = img_bytes.find(b"Exif\x00\x00", pos + 1)
+        if tags is None:
+            return "unavailable", []
+    tags = {k: v for k, v in tags.items() if not k.startswith("Thumbnail")}
+    if not tags:
+        head = img_bytes[:12]
+        is_image = (head[:3] == b"\xff\xd8\xff" or head[:4] in (b"II*\x00", b"MM\x00*", b"\x89PNG")
+                    or (head[:4] == b"RIFF" and head[8:12] == b"WEBP") or head[4:8] == b"ftyp")
+        # Only claim "no EXIF" for a recognised image; anything else is "could not read".
+        return ("none" if is_image else "unavailable"), []
+
+    def val(*keys):
+        for k in keys:
+            if k in tags and str(tags[k]).strip():
+                return str(tags[k]).strip(), k
+        return None, None
+
+    out = []
+    # Date exactly as stored; never converted. Only an offset tag can say more.
+    d, dk = val("EXIF DateTimeOriginal", "EXIF DateTimeDigitized", "Image DateTime")
+    if d:
+        label = {"EXIF DateTimeOriginal": "date taken", "EXIF DateTimeDigitized": "date digitized",
+                 "Image DateTime": "file modified date (date taken not recorded)"}[dk]
+        off, _ = val("EXIF OffsetTimeOriginal", "EXIF OffsetTimeDigitized", "EXIF OffsetTime")
+        zone = f"UTC offset tag in file: {off}" if off else "camera clock, time zone not recorded"
+        out.append(f"{'Date taken:' if dk == 'EXIF DateTimeOriginal' else label.capitalize() + ':':<15}{d}  ({zone})")
+    else:
+        out.append(f"{'Date taken:':<15}not recorded")
+    make, _ = val("Image Make")
+    model, _ = val("Image Model")
+    out.append(f"{'Camera:':<15}{' '.join(x for x in (make, model) if x) or 'not recorded'}")
+    sw, _ = val("Image Software")
+    out.append(f"{'Software:':<15}{sw or 'not recorded'}")
+    gps = _exif_gps_decimal(tags)
+    if gps:
+        out.append(f"{'GPS:':<15}{gps[0]:.6f}, {gps[1]:.6f}")
+        out.append(f"{'Map:':<15}https://www.google.com/maps?q={gps[0]:.6f},{gps[1]:.6f}")
+    else:
+        out.append(f"{'GPS:':<15}not recorded")
+    out.append("")
+    out.append("Metadata can be edited or stripped. Treat as a lead and preserve the original file.")
+    return "ok", out
+
+
 def module_photo_forensics(target, job_id, dob="", ssn="", oln="", extra=None):
     emit(job_id, "module_start", {"module": "photo_forensics"})
     from urllib.parse import quote
@@ -2287,7 +2375,18 @@ def module_photo_forensics(target, job_id, dob="", ssn="", oln="", extra=None):
         lines.append("")
         try:
             img_bytes = fetch_public_bytes(target, max_bytes=10 * 1024 * 1024, timeout=15)
-            if not tool_available("exiftool"):
+            ex_state, ex_lines = read_exif_summary(img_bytes)
+            if ex_state == "ok":
+                lines.append("Source: ExifRead (built-in EXIF reader)")
+                lines.append("")
+                lines.extend(ex_lines)
+            elif ex_state == "none":
+                lines.append("No EXIF metadata found in this file.")
+                lines.append("Social media and messaging apps usually strip EXIF, so this is common and does not")
+                lines.append("mean the original photo had none. Ask for the original file from the source.")
+                lines.append("")
+                lines.append("Metadata can be edited or stripped. Treat as a lead and preserve the original file.")
+            elif not tool_available("exiftool"):
                 lines.append("exiftool is NOT installed on this server, so no metadata was extracted.")
                 lines.append("This is not a finding. Download the image and run it through the EXIF tools above.")
             else:
@@ -4168,6 +4267,7 @@ def stream(job_id):
 @app.route("/api/health")
 def health():
     tools = {t: tool_available(t) for t in ["whois", "dig", "exiftool", "sherlock", "holehe"]}
+    tools["exifread"] = importlib.util.find_spec("exifread") is not None
     tools["sherlock"] = tools["sherlock"] or importlib.util.find_spec("sherlock_project") is not None
     tools["holehe"] = tools["holehe"] or importlib.util.find_spec("holehe") is not None
     return jsonify({
