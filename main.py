@@ -1307,7 +1307,6 @@ def module_public_records(target, job_id, dob="", ssn="", oln="", extra=None):
         ("JudyRecords ★ 740M US Cases FREE",   f"https://www.judyrecords.com/search?q={name_plus}"),
         (vine_label,                            vine_url),
         ("NM Corrections Inmate",               "https://www.cd.nm.gov/divisions/oid/offender-search/"),
-        ("JailBase (Arrest Bookings) ★ FREE",   f"https://www.jailbase.com/search/?name_searched={name_plus}"),
         ("Sex Offender Registry National",      f"https://www.nsopw.gov/Search/Results?firstName={first}&lastName={last}"),
     ]
     # NM's own registry is only relevant when the subject is NM-based (or no
@@ -1850,7 +1849,7 @@ def module_social_media(target, job_id, dob="", ssn="", oln="", extra=None):
                 lines.append(f"Source: {ddg_data['AbstractURL']}")
             lines.append("")
     except Exception as e:
-        log_err("DuckDuckGo social lookup", e)
+        source_unavailable(lines, "DuckDuckGo profile summary", e)
 
     result = "\n".join(lines)
     emit(job_id, "module_done", {"module": "social_media", "result": result})
@@ -2539,6 +2538,7 @@ def phone_pattern_analysis(number):
                 searched += 1
         except Exception as e:
             log_err(f"DuckDuckGo phone scrape ({fmt})", e)
+            blocked += 1  # a failed query is "not completed", never "nothing found"
 
     if not all_text:
         return {"confidence": "INSUFFICIENT DATA", "confidence_pct": 0, "names": [],
@@ -2679,7 +2679,7 @@ def module_phone(target, job_id, dob="", ssn="", oln="", extra=None):
                 lines.append("NOTE: Cross-reference top names through Skip Trace module.")
                 lines.append("")
             elif analysis and analysis.get("blocked"):
-                lines.append("Pattern analysis: NOT COMPLETED. The search engine blocked automated queries from this server.")
+                lines.append("Pattern analysis: NOT COMPLETED. The search engine blocked or failed the queries from this server.")
                 lines.append("This is NOT a negative result. Search the number by hand (see Google dorks below).")
                 lines.append("")
             else:
@@ -2710,8 +2710,10 @@ def module_phone(target, job_id, dob="", ssn="", oln="", extra=None):
                 lines.append(f"VoIP:         {ipqs_data.get('VOIP', False)}")
                 lines.append(f"Prepaid:      {ipqs_data.get('prepaid', False)}")
                 lines.append("")
+            else:
+                raise RuntimeError("IPQS returned an error: " + str(ipqs_data.get("message", "no success flag"))[:120])
         except Exception as e:
-            log_err("IPQS phone lookup", e)
+            source_unavailable(lines, "IPQS carrier lookup", e)
 
     if nv_key:
         try:
@@ -2726,8 +2728,10 @@ def module_phone(target, job_id, dob="", ssn="", oln="", extra=None):
                 lines.append(f"Carrier:      {nv_data.get('carrier', 'N/A')}")
                 lines.append(f"Location:     {nv_data.get('location', 'N/A')}")
                 lines.append("")
+            elif nv_data.get("success") is False or "error" in nv_data:
+                raise RuntimeError("Numverify returned an error: " + str((nv_data.get("error") or {}).get("info", "unknown"))[:120])
         except Exception as e:
-            log_err("Numverify phone lookup", e)
+            source_unavailable(lines, "Numverify carrier lookup", e)
 
     if not ipqs_key and not nv_key:
         lines.append("Add IPQS_API_KEY or NUMVERIFY_API_KEY to Render env vars for live carrier data.")
@@ -2817,26 +2821,14 @@ def module_email_investigate(target, job_id, dob="", ssn="", oln="", extra=None)
         lines.extend(used)
     lines.append("")
 
-    try:
-        rep_url = "https://emailrep.io/" + urllib.parse.quote(target, safe="")
-        rep_headers = {"Key": os.environ["EMAILREP_API_KEY"]} if os.environ.get("EMAILREP_API_KEY") else None
-        data = http_get_json(rep_url, headers=rep_headers, timeout=10)
-        details = data.get("details", {})
-        lines.append("=" * 50)
-        lines.append("EMAIL REPUTATION - FREE")
-        lines.append("=" * 50)
-        lines.append("")
-        lines.append(f"Reputation:    {data.get('reputation', 'N/A')}")
-        lines.append(f"Suspicious:    {data.get('suspicious', False)}")
-        lines.append(f"Blacklisted:   {details.get('blacklisted', False)}")
-        lines.append(f"Data Breach:   {details.get('data_breach', False)}")
-        lines.append(f"Disposable:    {details.get('disposable', False)}")
-        lines.append(f"Free Provider: {details.get('free_provider', False)}")
-        lines.append(f"Profiles:      {', '.join(details.get('profiles', [])) or 'None detected'}")
-        lines.append("")
-    except Exception as e:
-        source_unavailable(lines, "EmailRep.io reputation", e,
-                           "Keyless use allows only a few lookups per day. Set EMAILREP_API_KEY (free key) for more.")
+    # EmailRep: live call removed. emailrep.io rejects keyless requests and is
+    # closed to new users, so there is no way to get a key.
+    lines.append("=" * 50)
+    lines.append("EMAIL REPUTATION - EMAILREP")
+    lines.append("=" * 50)
+    lines.append("")
+    lines.append("EmailRep unavailable: service closed to new users")
+    lines.append("")
 
     try:
         domain = target.split("@")[1].strip()
@@ -2854,7 +2846,7 @@ def module_email_investigate(target, job_id, dob="", ssn="", oln="", extra=None)
                     lines.append("Mail Server: " + ", ".join(mx_recs[:4]))
                 lines.append("")
     except Exception as e:
-        log_err("email domain DNS", e)
+        source_unavailable(lines, "Email domain DNS lookup", e)
 
     lines.append("=" * 50)
     lines.append("FREE LOOKUP SITES")
@@ -3166,36 +3158,14 @@ def module_business(target, job_id, dob="", ssn="", oln="", extra=None):
     lines.append(f"TARGET: {target}")
     lines.append("")
 
-    try:
-        oc_url = ("https://api.opencorporates.com/v0.4/companies/search?q="
-                  + urllib.parse.quote_plus(target)
-                  + "&jurisdiction_code=us_nm&format=json")
-        oc_token = os.environ.get("OPENCORPORATES_API_TOKEN", "").strip()
-        if not oc_token:
-            raise RuntimeError("OPENCORPORATES_API_TOKEN is not set (the API no longer allows keyless use)")
-        data = http_get_json(oc_url + "&api_token=" + urllib.parse.quote(oc_token, safe=""), timeout=10)
-        companies = data.get("results", {}).get("companies", [])
-        if companies:
-            lines.append("=" * 50)
-            lines.append("OPENCORPORATES - NM RESULTS (FREE)")
-            lines.append("=" * 50)
-            lines.append("")
-            for c in companies[:5]:
-                co = c.get("company", {})
-                lines.append(f"  Name:       {co.get('name', 'N/A')}")
-                lines.append(f"  Status:     {co.get('current_status', 'N/A')}")
-                lines.append(f"  Type:       {co.get('company_type', 'N/A')}")
-                lines.append(f"  Registered: {co.get('incorporation_date', 'N/A')}")
-                lines.append(f"  Number:     {co.get('company_number', 'N/A')}")
-                lines.append(f"  URL:        {co.get('opencorporates_url', 'N/A')}")
-                lines.append("")
-        else:
-            lines.append("No NM results from OpenCorporates.")
-            lines.append("")
-    except Exception as e:
-        log_err("OpenCorporates search", e)
-        lines.append(f"[!] OpenCorporates: UNAVAILABLE ({short_err(e)}). NOT a negative result; use the Secretary of State links below.")
-        lines.append("")
+    # OpenCorporates API now requires a paid key: no live call, manual link only.
+    lines.append("=" * 50)
+    lines.append("OPENCORPORATES - MANUAL SEARCH")
+    lines.append("=" * 50)
+    lines.append("")
+    lines.append("[OpenCorporates search - open by hand]")
+    lines.append(f"  https://opencorporates.com/companies?q={name_plus}")
+    lines.append("")
 
     lines.append("=" * 50)
     lines.append("SECRETARY OF STATE - FREE")
@@ -3261,7 +3231,7 @@ def module_business(target, job_id, dob="", ssn="", oln="", extra=None):
                 lines.append(f"Source: {ddg_data['AbstractURL']}")
             lines.append("")
     except Exception as e:
-        log_err("DuckDuckGo business lookup", e)
+        source_unavailable(lines, "DuckDuckGo business summary", e)
 
     result = "\n".join(lines)
     emit(job_id, "module_done", {"module": "business", "result": result})
