@@ -11,8 +11,6 @@ Environment variables:
 SECRET_KEY            long random string, required
 USER_<name>           password:role:Display Name  (role is admin or user, colons allowed in the password)
 ALLOWED_ORIGINS       dashboard address(es), comma separated
-OPENCORPORATES_API_TOKEN business search
-EMAILREP_API_KEY      optional
 SUPABASE_URL and SUPABASE_SERVICE_KEY   audit log storage (optional, falls back to a local file that does not survive deploys)
 MODULE_DEADLINE_SECONDS  optional, default 140
 
