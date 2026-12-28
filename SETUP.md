@@ -15,4 +15,3 @@ SUPABASE_URL and SUPABASE_SERVICE_KEY   audit log storage (optional, falls back 
 MODULE_DEADLINE_SECONDS  optional, default 140
 
 Check /api/health after deploy. It lists which server tools (whois, dig, exiftool, sherlock, holehe) are present.
-Run tools/linkcheck.py main.py from an office computer to find dead links.

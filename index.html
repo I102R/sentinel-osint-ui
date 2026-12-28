@@ -86,6 +86,9 @@ aside{width:230px;border-right:1px solid var(--border);padding:14px 12px;display
 .card-status.running{color:var(--warn);}
 .card-status.done{color:var(--accent3);}
 .card-status.error{color:var(--danger);}
+.card-status.partial{color:var(--warn);}
+.card-content a{color:#4fc3f7;text-decoration:underline;word-break:break-all;}
+.card-content a:visited{color:#b39ddb;}
 .card-toggle{color:var(--dim);font-size:11px;transition:transform .2s;}
 .card-toggle.open{transform:rotate(180deg);}
 .card-body{padding:14px;border-top:1px solid var(--border);display:none;}
@@ -452,7 +455,6 @@ async function runInvestigation() {
 
   addHistory(query);
   stats.queries++;
-  logAudit(currentUser?.username || 'unknown', 'SEARCH', `Target type: ${targetType}`, query);
   updateStats();
 
   const resultsEl = document.getElementById('results');
@@ -535,9 +537,9 @@ async function runInvestigation() {
         if (event.type === 'module_start') {
           updateCard(modCards[d.module], 'running');
         } else if (event.type === 'module_done') {
-          updateCard(modCards[d.module], 'done', d.result);
+          updateCard(modCards[d.module], d.partial ? 'partial' : 'done', d.result);
           allResults[d.module] = d.result;
-          if (d.result && !/^\s*$/.test(d.result)) { stats.findings++; updateStats(); }
+          if (!d.partial && d.result && !/^\s*$/.test(d.result)) { stats.findings++; updateStats(); }
           markFinished(d.module);
         } else if (event.type === 'module_error') {
           updateCard(modCards[d.module], 'error', d.message);
@@ -627,6 +629,31 @@ function createCard(id, name, tag) {
   return el;
 }
 
+// Put result text into an element, turning http(s) URLs into links that open in a
+// new tab. Built from text nodes and anchors (never innerHTML), and only http/https
+// addresses become links, so result text cannot inject markup or script.
+function linkifyInto(el, text) {
+  el.textContent = '';
+  const str = String(text == null ? '' : text);
+  const re = /https?:\/\/[^\s<>"']+/g;
+  let last = 0, m;
+  while ((m = re.exec(str)) !== null) {
+    let url = m[0];
+    const trail = url.match(/[.,;:!?)\]}]+$/);   // punctuation that ends a sentence, not the address
+    if (trail) url = url.slice(0, url.length - trail[0].length);
+    if (m.index > last) el.appendChild(document.createTextNode(str.slice(last, m.index)));
+    const a = document.createElement('a');
+    a.href = url;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';   // do not tell the destination site where the click came from
+    a.textContent = url;
+    el.appendChild(a);
+    last = m.index + url.length;
+    re.lastIndex = last;
+  }
+  if (last < str.length) el.appendChild(document.createTextNode(str.slice(last)));
+}
+
 function updateCard(cardEl, state, content) {
   if (!cardEl) return;
   const id = cardEl.id.replace('card-', '');
@@ -638,10 +665,16 @@ function updateCard(cardEl, state, content) {
     document.getElementById(`cc-${id}`).textContent = 'Running…';
   } else if (state === 'done') {
     statusEl.innerHTML = '✓ DONE';
-    document.getElementById(`cc-${id}`).textContent = content || 'No results.';
+    linkifyInto(document.getElementById(`cc-${id}`), content || 'No results.');
+  } else if (state === 'partial') {
+    // The module ran out of time but sent what it had. Shown as a warning, not as done.
+    cardEl.className = 'card error';
+    statusEl.className = 'card-status partial';
+    statusEl.innerHTML = '⚠ PARTIAL';
+    linkifyInto(document.getElementById(`cc-${id}`), content || 'Partial result.');
   } else if (state === 'error') {
     statusEl.innerHTML = '✗ NO RESULT';
-    document.getElementById(`cc-${id}`).textContent = content || 'Module failed.';
+    linkifyInto(document.getElementById(`cc-${id}`), content || 'Module failed.');
   }
 }
 
@@ -904,7 +937,6 @@ function showPwErr(msg) {
 
 // The authoritative audit trail is written by the server. Nothing about targets is
 // stored in the browser.
-function logAudit() {}
 
 function updateUserDisplay() {
   if (currentUser) {

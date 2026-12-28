@@ -21,7 +21,7 @@ app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 try:
     from werkzeug.serving import WSGIRequestHandler
     WSGIRequestHandler.server_version = "FIVE-T"
-except:
+except Exception:
     pass
 
 _ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
@@ -58,29 +58,62 @@ def new_job(job_id, owner=""):
             "events": [],
             "cond": threading.Condition(),
             "owner": owner,
+            "closed": set(),      # modules already finalised at the deadline
+            "deadline": None,     # epoch seconds, set when the run starts
         }
+
+
+# Live buffers so a module that runs out of time can still report what it had
+# collected by then (see run_investigation).
+_partials = {}
+
+
+def register_partial(job_id, mod_id, lines):
+    """A module calls this right after creating its `lines` list."""
+    _partials[(job_id, mod_id)] = lines
+
+
+def tool_budget(job_id, want, reserve=10):
+    """Seconds a slow tool may run: what it asks for, but never past the job's
+    shared deadline minus a reserve, so the module can still write its report."""
+    job = jobs.get(job_id)
+    dl = job.get("deadline") if job else None
+    if not dl:
+        return want
+    return max(5, min(want, int(dl - time.time() - reserve)))
 
 
 def emit(job_id, event_type, data):
     job = jobs.get(job_id)
     if not job:
         return
+    # A module already finalised at the deadline must not report a second time.
+    if event_type in ("module_done", "module_error") and data.get("module") in job.get("closed", ()):
+        return
     with job["cond"]:
         job["events"].append({"type": event_type, "data": data})
         job["cond"].notify_all()
+
+
+_CHILD_ENV = dict(os.environ, PYTHONUNBUFFERED="1")  # Python tools print as they go
 
 
 def run_cmd(cmd, timeout=60):
     # cmd MUST be a list of arguments (no shell). This avoids shell-injection
     # and quoting bugs (e.g. names with apostrophes).
     try:
-        r = subprocess.run(cmd, shell=False, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, shell=False, capture_output=True, text=True, timeout=timeout,
+                           env=_CHILD_ENV)
         return r.stdout.strip(), r.stderr.strip(), r.returncode
     except FileNotFoundError:
         prog = cmd[0] if isinstance(cmd, (list, tuple)) and cmd else str(cmd)
         return "", f"Command not found: {prog}", 1
-    except subprocess.TimeoutExpired:
-        return "", "Timed out", 1
+    except subprocess.TimeoutExpired as e:
+        # Keep whatever the tool printed before the cutoff; callers report it as partial.
+        part = e.stdout
+        if isinstance(part, bytes):
+            part = part.decode("utf-8", "replace")
+        return (part or "").strip(), "Timed out", 1
     except Exception as e:
         return "", str(e), 1
 
@@ -89,6 +122,8 @@ def tool_available(name):
 
 # ── HTTP Helpers (stdlib urllib, no shell, no curl) ───────────────────────────
 DEFAULT_UA = "fivet-osint"
+_BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
 
 class HTTPFetchError(Exception):
@@ -257,7 +292,9 @@ def fetch_public_bytes(url, max_bytes=10 * 1024 * 1024, timeout=15):
     if not host_is_public(p.hostname):
         raise ValueError("URL points to a non-public address")
     opener = urllib.request.build_opener(_PublicOnlyRedirect)
-    req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_UA})
+    # A normal browser identity: do not announce "fivet-osint" to a site that may
+    # belong to the person being investigated.
+    req = urllib.request.Request(url, headers={"User-Agent": _BROWSER_UA})
     with opener.open(req, timeout=timeout) as r:
         return r.read(max_bytes)
 
@@ -332,19 +369,10 @@ def rdap_lookup(kind, value):
 
 
 def geoip_lookup(ip):
-    """IP geolocation with a fallback provider. Raises RuntimeError listing every
-    failure when both providers are unavailable."""
+    """IP geolocation: ipwho.is first, ipapi.co only as a fallback (ipapi.co's free
+    tier is now a small daily trial). Raises RuntimeError listing every failure
+    when both providers are unavailable."""
     errors = []
-    try:
-        d = http_get_json("https://ipapi.co/" + urllib.parse.quote(ip, safe="") + "/json/", timeout=8)
-        if d.get("error"):
-            raise ValueError(d.get("reason") or "provider error")
-        return {"ip": d.get("ip", ip), "city": d.get("city"), "region": d.get("region"),
-                "country": d.get("country_name"), "org": d.get("org"),
-                "timezone": d.get("timezone"), "lat": d.get("latitude"),
-                "lon": d.get("longitude"), "source": "ipapi.co"}
-    except Exception as e:
-        errors.append(f"ipapi.co: {short_err(e)}")
     try:
         d = http_get_json("https://ipwho.is/" + urllib.parse.quote(ip, safe=""), timeout=8)
         if d.get("success") is False:
@@ -356,6 +384,16 @@ def geoip_lookup(ip):
                 "lon": d.get("longitude"), "source": "ipwho.is"}
     except Exception as e:
         errors.append(f"ipwho.is: {short_err(e)}")
+    try:
+        d = http_get_json("https://ipapi.co/" + urllib.parse.quote(ip, safe="") + "/json/", timeout=8)
+        if d.get("error"):
+            raise ValueError(d.get("reason") or "provider error")
+        return {"ip": d.get("ip", ip), "city": d.get("city"), "region": d.get("region"),
+                "country": d.get("country_name"), "org": d.get("org"),
+                "timezone": d.get("timezone"), "lat": d.get("latitude"),
+                "lon": d.get("longitude"), "source": "ipapi.co (fallback)"}
+    except Exception as e:
+        errors.append(f"ipapi.co: {short_err(e)}")
     raise RuntimeError("; ".join(errors))
 
 
@@ -382,8 +420,53 @@ def nhtsa_decode_vin(vin):
 
 
 # ── Username / email scanners (honest about what ran) ─────────────────────────
-def run_username_scanners(target):
+def _sherlock_lines(target, cmd, budget):
     out = []
+    tmp = tempfile.mkdtemp(prefix="fivet_sh_")
+    try:
+        so, se, rc = run_cmd(cmd + [target, "--timeout", "8", "--folderoutput", tmp], timeout=budget)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    found = [l.strip() for l in strip_ansi(so).splitlines() if l.strip().startswith("[+]")]
+    timed_out = (se == "Timed out")
+    if timed_out:
+        out.append(f"[SHERLOCK] TIMED OUT after {budget}s. {len(found)} account(s) found before the cutoff; "
+                   "the remaining sites were NOT checked. NOT a negative result.")
+        out.extend(found)
+    elif found:
+        out.append(f"[SHERLOCK] {len(found)} possible account(s). Existence only; confirm each by hand.")
+        out.extend(found)
+    elif rc == 0:
+        out.append("[SHERLOCK] ran and found nothing. Sites that block bots are missed, so this is not proof of absence.")
+    else:
+        err = (strip_ansi(se) or strip_ansi(so)).strip().splitlines()
+        out.append("[SHERLOCK] FAILED: " + (err[-1][:200] if err else f"exit code {rc}") + ". NOT a negative result.")
+    out.append("")
+    return out
+
+
+def _maigret_lines(target, budget):
+    out = []
+    mcmd = ["maigret"] if tool_available("maigret") else ["python3", "-m", "maigret"]
+    mo, me, mrc = run_cmd(mcmd + [target, "--top-sites", "50", "--no-color"], timeout=budget)
+    mfound = [l.strip() for l in strip_ansi(mo).splitlines() if l.strip().startswith("[+]")]
+    if me == "Timed out":
+        out.append(f"[MAIGRET] TIMED OUT after {budget}s. {len(mfound)} account(s) found before the cutoff; "
+                   "the remaining sites were NOT checked. NOT a negative result.")
+        out.extend(mfound[:60])
+    elif mfound:
+        out.append(f"[MAIGRET] {len(mfound)} possible account(s)")
+        out.extend(mfound[:60])
+    else:
+        out.append("[MAIGRET] ran, no accounts reported." if mrc == 0 else "[MAIGRET] FAILED. NOT a negative result.")
+    out.append("")
+    return out
+
+
+def run_username_scanners(target, job_id=None):
+    """Run Sherlock and Maigret at the same time (they used to run one after the
+    other, up to 4 minutes, past the job deadline). Each gets a time budget that
+    ends before the deadline so its partial findings can still be reported."""
     if not safe_arg(target):
         return ["Scanners skipped: a username cannot start with '-' or contain spaces.", ""]
     cmd = None
@@ -393,40 +476,42 @@ def run_username_scanners(target):
         cmd = ["python3", "-m", "sherlock_project"]
     elif importlib.util.find_spec("sherlock") is not None:
         cmd = ["python3", "-m", "sherlock"]
-    if not cmd:
-        out += ["[SHERLOCK] NOT INSTALLED on this server, so it did not run. Use the manual links below.", ""]
-    else:
-        tmp = tempfile.mkdtemp(prefix="fivet_sh_")
+    have_maigret = tool_available("maigret") or importlib.util.find_spec("maigret") is not None
+
+    results = {}
+    threads = []
+
+    def go(key, fn, *args):
         try:
-            so, se, rc = run_cmd(cmd + [target, "--timeout", "8", "--folderoutput", tmp], timeout=120)
-        finally:
-            shutil.rmtree(tmp, ignore_errors=True)
-        found = [l.strip() for l in strip_ansi(so).splitlines() if l.strip().startswith("[+]")]
-        if found:
-            out.append(f"[SHERLOCK] {len(found)} possible account(s). Existence only; confirm each by hand.")
-            out.extend(found)
-        elif rc == 0:
-            out.append("[SHERLOCK] ran and found nothing. Sites that block bots are missed, so this is not proof of absence.")
-        else:
-            err = (strip_ansi(se) or strip_ansi(so)).strip().splitlines()
-            out.append("[SHERLOCK] FAILED: " + (err[-1][:200] if err else f"exit code {rc}") + ". NOT a negative result.")
-        out.append("")
-    if tool_available("maigret") or importlib.util.find_spec("maigret") is not None:
-        mcmd = ["maigret"] if tool_available("maigret") else ["python3", "-m", "maigret"]
-        mo, me, mrc = run_cmd(mcmd + [target, "--top-sites", "50", "--no-color"], timeout=120)
-        mfound = [l.strip() for l in strip_ansi(mo).splitlines() if l.strip().startswith("[+]")]
-        if mfound:
-            out.append(f"[MAIGRET] {len(mfound)} possible account(s)")
-            out.extend(mfound[:60])
-        else:
-            out.append("[MAIGRET] ran, no accounts reported." if mrc == 0 else "[MAIGRET] FAILED. NOT a negative result.")
-        out.append("")
+            results[key] = fn(*args)
+        except Exception as e:
+            log_err(f"{key} scanner", e)
+            results[key] = [f"[{key.upper()}] FAILED ({short_err(e)}). NOT a negative result.", ""]
+
+    if cmd:
+        threads.append(threading.Thread(target=go, args=("sherlock", _sherlock_lines, target, cmd,
+                                                         tool_budget(job_id, 120))))
+    if have_maigret:
+        threads.append(threading.Thread(target=go, args=("maigret", _maigret_lines, target,
+                                                         tool_budget(job_id, 120))))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    out = []
+    if cmd:
+        out += results.get("sherlock", [])
+    else:
+        out += ["[SHERLOCK] NOT INSTALLED on this server, so it did not run. Use the manual links below.", ""]
+    if have_maigret:
+        out += results.get("maigret", [])
     else:
         out += ["[MAIGRET] not installed (optional).", ""]
     return out
 
 
-def run_holehe(email):
+def run_holehe(email, job_id=None):
     """Return (used_sites, status_text). Output is parsed from the [+] lines only;
     the old code discarded any output containing the word 'holehe', which the
     tool's own banner always includes."""
@@ -440,9 +525,13 @@ def run_holehe(email):
                "--only-used", "--no-color", email]
     else:
         return [], "NOT INSTALLED on this server, so it did not run"
-    so, se, rc = run_cmd(cmd, timeout=150)
+    budget = tool_budget(job_id, 150)
+    so, se, rc = run_cmd(cmd, timeout=budget)
     used = [strip_ansi(l).strip() for l in so.splitlines() if strip_ansi(l).strip().startswith("[+]")]
     limited = sum(1 for l in so.splitlines() if strip_ansi(l).strip().startswith("[x]"))
+    if se == "Timed out":
+        return used, (f"TIMED OUT after {budget}s. The sites listed below were checked before the cutoff; "
+                      "the rest were NOT checked. NOT a negative result")
     if used:
         return used, ("ran" + (f"; {limited} site(s) rate limited" if limited else ""))
     if rc != 0:
@@ -1127,6 +1216,7 @@ def module_people_search(target, job_id, dob="", ssn="", oln="", extra=None):
     seen = set()   # report-wide URL dedup across every section below
 
     lines = []
+    register_partial(job_id, "people", lines)
     lines.append(f"TARGET:   {name_part}")
     if location_part:
         lines.append(f"LOCATION: {location_part}")
@@ -1260,6 +1350,7 @@ def module_public_records(target, job_id, dob="", ssn="", oln="", extra=None):
     seen = set()   # report-wide URL dedup across every section below
 
     lines = []
+    register_partial(job_id, "public_records", lines)
     lines.append(f"TARGET: {name_part}")
     if dob:
         lines.append(f"DOB:    {dob}")
@@ -1366,6 +1457,7 @@ def module_property(target, job_id, dob="", ssn="", oln="", extra=None):
     seen = set()   # report-wide URL dedup across every section below
 
     lines = []
+    register_partial(job_id, "property", lines)
     lines.append(f"TARGET: {name_part}")
     if location_part:
         lines.append(f"LOCATION: {location_part}")
@@ -1460,6 +1552,7 @@ def module_skip_trace(target, job_id, dob="", ssn="", oln="", extra=None):
     seen = set()   # report-wide URL dedup across every section below
 
     lines = []
+    register_partial(job_id, "skip_trace", lines)
     lines.append(f"TARGET:   {name_part}")
     if location_part:
         lines.append(f"LOCATION: {location_part}")
@@ -1733,6 +1826,7 @@ def module_social_media(target, job_id, dob="", ssn="", oln="", extra=None):
     handle = username.lower() if username else f"{first.lower()}{last.lower()}"
 
     lines = []
+    register_partial(job_id, "social_media", lines)
     lines.append(f"TARGET: {name_quoted}")
     if username:
         lines.append(f"USERNAME: {username}")
@@ -1892,6 +1986,7 @@ def module_social_footprint(target, job_id, dob="", ssn="", oln="", extra=None):
         username_variants = []
 
     lines = []
+    register_partial(job_id, "social_footprint", lines)
     lines.append(f"TARGET:   {name_part}")
     if location_part:
         lines.append(f"LOCATION: {location_part}")
@@ -2051,6 +2146,7 @@ def module_hit_and_run(target, job_id, dob="", ssn="", oln="", extra=None):
     state_name = STATE_NAMES.get(state, "new-mexico").replace("-", " ").title()
 
     lines = []
+    register_partial(job_id, "hit_and_run", lines)
     lines.append(f"TARGET:  {target}")
     if is_vin:
         lines.append(f"PARSED:  VIN={plate}")
@@ -2287,6 +2383,7 @@ def module_photo_forensics(target, job_id, dob="", ssn="", oln="", extra=None):
     emit(job_id, "module_start", {"module": "photo_forensics"})
     from urllib.parse import quote
     lines = []
+    register_partial(job_id, "photo_forensics", lines)
     lines.append(f"TARGET: {target}")
     lines.append("")
     is_url = target.startswith("http")
@@ -2421,6 +2518,7 @@ def module_photo_forensics(target, job_id, dob="", ssn="", oln="", extra=None):
 def module_geolocation(target, job_id, dob="", ssn="", oln="", extra=None):
     emit(job_id, "module_start", {"module": "geolocation"})
     lines = []
+    register_partial(job_id, "geolocation", lines)
     lines.append(f"TARGET: {target}")
     lines.append("")
     loc_plus = urllib.parse.quote_plus(target)
@@ -2505,6 +2603,7 @@ def module_geolocation(target, job_id, dob="", ssn="", oln="", extra=None):
 def module_username_search(target, job_id, dob="", ssn="", oln="", extra=None):
     emit(job_id, "module_start", {"module": "username_search"})
     lines = []
+    register_partial(job_id, "username_search", lines)
     lines.append(f"TARGET USERNAME: {target}")
     lines.append("")
 
@@ -2512,7 +2611,7 @@ def module_username_search(target, job_id, dob="", ssn="", oln="", extra=None):
     lines.append("AUTOMATED SCANNER")
     lines.append("=" * 50)
     lines.append("")
-    lines.extend(run_username_scanners(target))
+    lines.extend(run_username_scanners(target, job_id))
 
     lines.append("=" * 50)
     lines.append("MANUAL USERNAME SEARCH - FREE")
@@ -2616,7 +2715,8 @@ def phone_pattern_analysis(number):
     searched = 0
     blocked = 0
 
-    for fmt in formats[:6]:  # Cap at 6 to avoid rate limiting on Render
+    def one_query(fmt):
+        """Return ("text", snippet) | ("empty", "") | ("blocked", "")."""
         try:
             html = http_post(
                 "https://html.duckduckgo.com/html/",
@@ -2628,19 +2728,28 @@ def phone_pattern_analysis(number):
             # results. That is a blocked query, not "nothing found".
             if re.search(r"anomaly|captcha|unusual traffic|are you a human", html, re.I) \
                     and "result__snippet" not in html:
-                blocked += 1
-                continue
+                return "blocked", ""
             matches = re.findall(r'class=.result__snippet.[^>]*>([^<]+)<', html)
             snippet = " ".join(matches[:15])
-            if snippet:
-                all_text.append(snippet)
-                searched += 1
+            return ("text", snippet) if snippet else ("empty", "")
         except Exception as e:
-            log_err(f"DuckDuckGo phone scrape ({fmt})", e)
-            blocked += 1  # a failed query is "not completed", never "nothing found"
+            log_err("DuckDuckGo phone scrape (number not logged)", e)
+            return "blocked", ""  # a failed query is "not completed", never "nothing found"
+
+    # Three number formats, searched at the same time (was six, one after another,
+    # up to about 72 seconds). Three formats cover the common ways pages print a number.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        outcomes = list(pool.map(one_query, formats[:3]))
+    for kind, snippet in outcomes:
+        if kind == "text":
+            all_text.append(snippet)
+            searched += 1
+        elif kind == "blocked":
+            blocked += 1
 
     if not all_text:
-        return {"confidence": "INSUFFICIENT DATA", "confidence_pct": 0, "names": [],
+        return {"confidence": "INSUFFICIENT DATA", "names": [],
                 "locations": [], "usernames": [], "formats_searched": 0, "blocked": blocked}
 
     combined = " ".join(all_text).lower()
@@ -2712,20 +2821,15 @@ def phone_pattern_analysis(number):
     max_name_count = top_names[0][1] if top_names else 0
     if max_name_count >= 8:
         confidence = "HIGH"
-        conf_pct = min(95, 60 + max_name_count * 3)
     elif max_name_count >= 4:
         confidence = "MEDIUM"
-        conf_pct = 40 + max_name_count * 4
     elif max_name_count >= 2:
         confidence = "LOW"
-        conf_pct = 20 + max_name_count * 5
     else:
         confidence = "INSUFFICIENT DATA"
-        conf_pct = 0
 
     return {
         "confidence": confidence,
-        "confidence_pct": conf_pct,
         "names": top_names,
         "locations": top_locs,
         "usernames": top_users,
@@ -2741,6 +2845,7 @@ def module_phone(target, job_id, dob="", ssn="", oln="", extra=None):
     phone_plus1 = f"+1{clean}" if len(clean) == 10 else target
 
     lines = []
+    register_partial(job_id, "phone", lines)
     lines.append(f"TARGET:    {formatted}")
     lines.append(f"CLEANED:   {clean}")
     lines.append("")
@@ -2754,7 +2859,10 @@ def module_phone(target, job_id, dob="", ssn="", oln="", extra=None):
                 lines.append("PATTERN ANALYSIS - LIVE CROSS-ENGINE CORRELATION")
                 lines.append("=" * 50)
                 lines.append("")
-                lines.append(f"Signal:      {analysis['confidence']} (a name repeated across search snippets; NOT verified)")
+                top = analysis["names"][0] if analysis["names"] else None
+                if top:
+                    lines.append(f"Repetition:  the most repeated name, {top[0]}, appeared {top[1]}x in the search snippets.")
+                lines.append("             That counts how often a name appeared. It is NOT a confidence that the name belongs to this number's owner.")
                 lines.append(f"Formats searched: {analysis['formats_searched']} variations across DuckDuckGo")
                 lines.append("Names are pulled from snippets by pattern and include false positives. Treat as leads only.")
                 lines.append("")
@@ -2792,7 +2900,7 @@ def module_phone(target, job_id, dob="", ssn="", oln="", extra=None):
     ipqs_key = os.environ.get("IPQS_API_KEY", "")
     nv_key = os.environ.get("NUMVERIFY_API_KEY", "")
 
-    if ipqs_key:
+    def _ipqs(lines):
         try:
             ipqs_url = ("https://www.ipqualityscore.com/api/json/phone/"
                         + urllib.parse.quote(ipqs_key, safe="")
@@ -2814,7 +2922,7 @@ def module_phone(target, job_id, dob="", ssn="", oln="", extra=None):
         except Exception as e:
             source_unavailable(lines, "IPQS carrier lookup", e)
 
-    if nv_key:
+    def _numverify(lines):
         try:
             nv_url = ("http://apilayer.net/api/validate?access_key="
                       + urllib.parse.quote_plus(nv_key)
@@ -2831,6 +2939,22 @@ def module_phone(target, job_id, dob="", ssn="", oln="", extra=None):
                 raise RuntimeError("Numverify returned an error: " + str((nv_data.get("error") or {}).get("info", "unknown"))[:120])
         except Exception as e:
             source_unavailable(lines, "Numverify carrier lookup", e)
+
+    # The two carrier lookups run at the same time, and only if their key is set.
+    carrier = []
+    if ipqs_key:
+        carrier.append(_ipqs)
+    if nv_key:
+        carrier.append(_numverify)
+    if carrier:
+        outs = [[] for _ in carrier]
+        workers = [threading.Thread(target=fn, args=(buf,)) for fn, buf in zip(carrier, outs)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+        for buf in outs:
+            lines.extend(buf)
 
     if not ipqs_key and not nv_key:
         lines.append("Add IPQS_API_KEY or NUMVERIFY_API_KEY to Render env vars for live carrier data.")
@@ -2906,10 +3030,11 @@ def module_phone(target, job_id, dob="", ssn="", oln="", extra=None):
 def module_email_investigate(target, job_id, dob="", ssn="", oln="", extra=None):
     emit(job_id, "module_start", {"module": "email_investigate"})
     lines = []
+    register_partial(job_id, "email_investigate", lines)
     lines.append(f"TARGET EMAIL: {target}")
     lines.append("")
 
-    used, hh_status = run_holehe(target)
+    used, hh_status = run_holehe(target, job_id)
     lines.append("=" * 50)
     lines.append("HOLEHE - ACCOUNT DETECTION (120+ SITES)")
     lines.append("=" * 50)
@@ -3010,6 +3135,7 @@ def module_email_investigate(target, job_id, dob="", ssn="", oln="", extra=None)
 def module_breach_leak(target, job_id, dob="", ssn="", oln="", extra=None):
     emit(job_id, "module_start", {"module": "breach_leak"})
     lines = []
+    register_partial(job_id, "breach_leak", lines)
 
     ex = extra or {}
     provided_email = (ex.get("email") or "").strip()
@@ -3172,6 +3298,7 @@ def module_plate_lookup(target, job_id, dob="", ssn="", oln="", extra=None):
         state = "NM"
 
     lines = []
+    register_partial(job_id, "plate_lookup", lines)
     lines.append(f"TARGET PLATE: {plate}")
     lines.append(f"STATE:        {state}")
     lines.append(f"NOTE: DPPA permissible purpose required. Law firms qualify.")
@@ -3254,6 +3381,7 @@ def module_business(target, job_id, dob="", ssn="", oln="", extra=None):
     name_url = target.replace(" ", "-").lower()
 
     lines = []
+    register_partial(job_id, "business", lines)
     lines.append(f"TARGET: {target}")
     lines.append("")
 
@@ -3347,6 +3475,7 @@ def module_whois(target, job_id, dob="", ssn="", oln="", extra=None):
     kind = "ip" if valid_ip(t) else "domain"
     errors = []
     lines = []
+    register_partial(job_id, "whois", lines)
     if kind == "domain" and not valid_hostname(t):
         result = "Not a valid domain name or IP address."
     else:
@@ -3581,6 +3710,7 @@ def module_google_dorks(target, job_id, dob="", ssn="", oln="", extra=None):
     emit(job_id, "module_start", {"module": "dorks"})
 
     lines = []
+    register_partial(job_id, "dorks", lines)
     lines.append(f"TARGET: {target}")
     lines.append("")
     lines.append("Advanced dork operators - these go beyond what other modules generate.")
@@ -3800,6 +3930,9 @@ def run_investigation(job_id, target, target_type, selected_modules, dob="", ssn
         elif tt in ("DOMAIN", "IP"):
             selected_modules = [m for m in selected_modules if m not in PERSON_ONLY_MODULES]
 
+        deadline = time.time() + MODULE_DEADLINE_SECONDS
+        if job_id in jobs:
+            jobs[job_id]["deadline"] = deadline
         threads, started = [], []
         for mod_id in selected_modules:
             fn = MODULE_MAP.get(mod_id)
@@ -3812,16 +3945,26 @@ def run_investigation(job_id, target, target_type, selected_modules, dob="", ssn
                 t.start()
 
         # One shared deadline for the whole job, not 130 seconds per module.
-        deadline = time.time() + MODULE_DEADLINE_SECONDS
         for t in threads:
             t.join(timeout=max(0.0, deadline - time.time()))
 
         reported = _finished_modules(job_id)
         for mod_id in started:
             if mod_id not in reported:
-                emit(job_id, "module_error", {
-                    "module": mod_id,
-                    "message": f"Timed out after {MODULE_DEADLINE_SECONDS}s with no result. This is NOT a negative result."})
+                buf = _partials.get((job_id, mod_id))
+                if buf:
+                    # Report what was collected instead of discarding it.
+                    text = (f"[!] PARTIAL RESULT. This module did not finish within {MODULE_DEADLINE_SECONDS}s. "
+                            "What follows was collected before the cutoff. Anything missing was NOT searched. "
+                            "This is NOT a negative result.\n\n" + "\n".join(list(buf)))
+                    emit(job_id, "module_done", {"module": mod_id, "result": text, "partial": True})
+                else:
+                    emit(job_id, "module_error", {
+                        "module": mod_id,
+                        "message": f"Timed out after {MODULE_DEADLINE_SECONDS}s with no result. This is NOT a negative result."})
+                jobs[job_id]["closed"].add(mod_id)
+        for key in [k for k in _partials if k[0] == job_id]:
+            _partials.pop(key, None)
 
         emit(job_id, "done", {"message": f"Complete: {target}"})
         jobs[job_id]["status"] = "complete"
@@ -3921,10 +4064,16 @@ def verify_session_token(token):
     iat = payload.get("iat", 0)
     if not isinstance(iat, (int, float)) or (time.time() - iat) > TOKEN_TTL_SECONDS:
         return None
+    # The user must still exist in the Render settings. Deleting a USER_ entry
+    # ends that person's access at once, not when the token expires. Role and
+    # name come from the current settings, so a role change also takes effect.
+    user = get_users().get(str(payload.get("u", "")).lower())
+    if not user:
+        return None
     return {
         "username": payload.get("u", ""),
-        "role": payload.get("r", ""),
-        "name": payload.get("n", ""),
+        "role": user["role"],
+        "name": user["name"],
         "created": iat,
     }
 

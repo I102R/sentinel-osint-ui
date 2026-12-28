@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.pyc
+
+# Local audit-log fallback file: contains investigator and target names. Never publish.
+fivet_audit_log.json
+
+# Local tooling and secrets
+.claude/
+.env
+venv/
+.venv/
