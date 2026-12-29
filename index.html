@@ -103,6 +103,15 @@ aside{width:230px;border-right:1px solid var(--border);padding:14px 12px;display
 .spinner{display:inline-block;width:10px;height:10px;border:2px solid var(--border);border-top-color:var(--warn);border-radius:50%;animation:spin .7s linear infinite;}
 @keyframes spin{to{transform:rotate(360deg)}}
 .right{width:185px;border-left:1px solid var(--border);padding:14px 12px;display:flex;flex-direction:column;gap:14px;flex-shrink:0;}
+.seg{display:flex;border:1px solid var(--accent);border-radius:4px;overflow:hidden;}
+.seg-btn{flex:1;padding:9px 4px;background:transparent;border:0;color:var(--dim);font-family:'Share Tech Mono',monospace;font-size:10px;letter-spacing:1px;cursor:pointer;transition:all .15s;}
+.seg-btn+.seg-btn{border-left:1px solid var(--accent);}
+.seg-btn:hover{color:var(--accent);}
+.seg-btn.active{background:var(--accent);color:#04121a;font-weight:bold;}
+.seg-hint{font-family:'Share Tech Mono',monospace;font-size:9px;color:var(--dim);margin-top:5px;line-height:1.5;}
+.upl{margin-top:8px;padding:8px 10px;border:1px dashed var(--border);border-radius:4px;font-family:'Share Tech Mono',monospace;font-size:10px;color:var(--dim);}
+.upl button{padding:5px 10px;background:transparent;border:1px solid var(--accent);color:var(--accent);font-family:'Share Tech Mono',monospace;font-size:10px;cursor:pointer;border-radius:3px;}
+.upl button:disabled{opacity:.5;cursor:default;}
 .history-item{padding:6px 8px;border:1px solid var(--border);border-radius:3px;margin-bottom:4px;font-family:'Share Tech Mono',monospace;font-size:10px;color:var(--dim);cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:all .15s;}
 .history-item:hover{border-color:var(--accent);color:var(--accent);}
 .ai-btn{width:100%;padding:9px;background:rgba(0,168,150,0.12);border:1px solid var(--accent);color:var(--accent);font-family:'Share Tech Mono',monospace;font-size:10px;letter-spacing:1px;cursor:pointer;border-radius:3px;transition:all .2s;line-height:1.4;}
@@ -200,6 +209,12 @@ select.idf{cursor:pointer;}
         <div class="idf-row" style="margin-top:6px;">
           <input id="caseInput" class="idf" type="text" maxlength="40" placeholder="Case / matter no. (optional; printed on the report and recorded in the audit log)" autocomplete="off"/>
         </div>
+        <div class="upl">
+          PHOTO UPLOAD (reads date, camera, software and GPS from an image on your computer):
+          <input id="photoFile" type="file" accept="image/*,.heic,.heif" style="margin:0 6px;font-size:10px;color:var(--dim);max-width:230px;"/>
+          <button id="photoBtn" type="button" onclick="uploadPhoto()">READ EXIF</button>
+          <div id="photoMsg" style="margin-top:4px;line-height:1.5;">JPEG, PNG, HEIC, TIFF or WEBP, up to 10 MB. The file is read in memory and never stored. Only that an upload happened is logged, not the file or its name.</div>
+        </div>
         <div id="identifierRow" autocomplete="off" style="display:none;margin-top:8px;">
           <div class="idf-grp">Name parts (optional - override quick-entry box; paternal = primary surname)</div>
           <div class="idf-row">
@@ -260,15 +275,22 @@ select.idf{cursor:pointer;}
     </div>
     <div class="right">
       <div>
-        <div class="slabel">History</div>
+        <div class="slabel" style="display:flex;align-items:center;justify-content:space-between;">History
+          <button id="clearHistBtn" onclick="clearHistory()" title="Erase the search history list" style="padding:2px 8px;background:transparent;border:1px solid var(--border);color:var(--dim);font-family:'Share Tech Mono',monospace;font-size:9px;cursor:pointer;border-radius:3px;letter-spacing:1px;">CLEAR</button>
+        </div>
         <div id="historyList"><div style="font-family:Share Tech Mono,monospace;font-size:10px;color:var(--dim);">No searches yet</div></div>
       </div>
       <div style="margin-top:auto;display:flex;flex-direction:column;gap:8px;">
         <button class="ai-btn" id="aiBtn" onclick="analyzeWithAI()" disabled>⚡ ANALYZE WITH AI</button>
-        <select id="reportMode" class="idf" title="Which report EXPORT and PRINT / PDF produce" style="width:100%;flex:none;">
-          <option value="full">Report: full</option>
-          <option value="findings">Report: findings only</option>
-        </select>
+        <div>
+          <div class="slabel">Report type</div>
+          <input type="hidden" id="reportMode" value="full"/>
+          <div class="seg" id="reportSeg" role="group" aria-label="Report type for EXPORT, PRINT / PDF and SAVE PDF">
+            <button type="button" class="seg-btn active" data-mode="full" onclick="setReportMode('full')">FULL REPORT</button>
+            <button type="button" class="seg-btn" data-mode="findings" onclick="setReportMode('findings')">FINDINGS ONLY</button>
+          </div>
+          <div class="seg-hint" id="reportHint">Everything, including every search link.</div>
+        </div>
         <button class="exp-btn" id="expBtn" onclick="exportReport()" disabled>⬇ EXPORT</button>
         <button class="exp-btn" id="printBtn" onclick="printReport()" disabled>🖨 PRINT / PDF</button>
         <button class="exp-btn" id="saveBtn" onclick="savePdf()" disabled>💾 SAVE PDF</button>
@@ -354,6 +376,10 @@ const ALL_MODULES = [
   { id:'breach_leak',       name:'Breach & Leak',           tag:'LEAK',  types:['PERSON','EMAIL','USERNAME'] },
   // COMPANY
   { id:'business',          name:'Business Search',         tag:'BIZ',   types:['COMPANY'] },
+  // Crash-case sources: on for COMPANY (carrier), optional (unticked) for PERSON and PLATE
+  { id:'crash_sources',     name:'Crash Case Sources',      tag:'CRSH',  types:['COMPANY','PERSON','PLATE'], optionalFor:['PERSON','PLATE'] },
+  // Not a selectable module: the card made by the photo upload box
+  { id:'photo_upload',      name:'Photo Upload (EXIF)',     tag:'UPLD',  types:[] },
   // LOCATION / IP
   { id:'geolocation',       name:'Geolocation Intel',       tag:'GEO',   types:['LOCATION','IP'] },
   // DOMAIN / IP
@@ -408,7 +434,8 @@ function renderModules() {
   list.innerHTML = '';
   ALL_MODULES.forEach(mod => {
     const relevant = mod.types && mod.types.includes(targetType);
-    if (relevant && mod.id !== 'dorks' && !activeModIds.has(mod.id)) {
+    const optional = mod.id === 'dorks' || (mod.optionalFor && mod.optionalFor.includes(targetType));
+    if (relevant && !optional && !activeModIds.has(mod.id)) {
       activeModIds.add(mod.id);
     }
     // Always ensure dorks starts unchecked
@@ -801,6 +828,49 @@ function updateCard(cardEl, state, content, meta) {
   }
 }
 
+// Upload an image and show its EXIF as one more card. The browser sends the file once; the server reads
+// it in memory and keeps neither the file nor its name.
+async function uploadPhoto() {
+  const msg = document.getElementById('photoMsg');
+  const input = document.getElementById('photoFile');
+  const btn = document.getElementById('photoBtn');
+  const say = (t, bad) => { msg.textContent = t; msg.style.color = bad ? 'var(--danger)' : 'var(--dim)'; };
+  const file = input.files && input.files[0];
+  if (!authToken) { say('Log in first.', true); return; }
+  if (!file) { say('Choose an image file first.', true); return; }
+  if (file.size > 10 * 1024 * 1024) { say('That file is larger than the 10 MB limit. Nothing was sent.', true); return; }
+  if (!BACKEND) { say('Set your backend URL first.', true); return; }
+  btn.disabled = true; say('Reading the image...', false);
+  try {
+    const fd = new FormData();
+    fd.append('token', authToken);
+    fd.append('case_no', cleanCaseNo(document.getElementById('caseInput')?.value));
+    fd.append('file', file);
+    const res = await fetch(`${BACKEND}/api/photo/exif`, { method: 'POST', body: fd });
+    let j = {};
+    try { j = await res.json(); } catch (_) {}
+    if (res.status === 401) { say('Your session expired. Log in again.', true); return; }
+    if (!res.ok) { say((j && j.error) || `The upload failed (HTTP ${res.status}). Nothing was stored.`, true); return; }
+    const resultsEl = document.getElementById('results');
+    const empty = document.getElementById('emptyState'); if (empty) empty.remove();
+    const old = document.getElementById('card-photo_upload'); if (old) old.remove();
+    const card = createCard('photo_upload', 'Photo Upload (EXIF)', 'UPLD');
+    resultsEl.insertBefore(card, resultsEl.firstChild);
+    const ok = j.status === 'live';
+    const meta = { status: ok ? 'live' : 'unavailable', ran_at: j.ran_at || null, live_ok: ok ? 1 : 0,
+      sources: [{ name: 'ExifRead (uploaded image)', state: ok ? 'live' : 'unavailable', ok: ok ? 1 : 0, failed: ok ? 0 : 1, partial: 0, empty: 0, why: ok ? '' : 'the reader could not read this file' }] };
+    updateCard(card, 'done', j.result, meta);
+    allResults.photo_upload = j.result; allMeta.photo_upload = metaFrom(meta);
+    if (!runMods.includes('photo_upload')) runMods.push('photo_upload');
+    if (!runTarget) { runTarget = 'Photo upload (file not stored)'; runType = 'FILE'; }
+    ['expBtn', 'printBtn', 'saveBtn'].forEach(id => { document.getElementById(id).disabled = false; });
+    say('Done. The file was not stored.', false);
+    input.value = '';
+  } catch (e) {
+    say('Could not reach the server. Nothing was stored. Try again in a minute.', true);
+  } finally { btn.disabled = false; }
+}
+
 function toggleCard(id) {
   document.getElementById(`cb-${id}`).classList.toggle('open');
   document.getElementById(`ct-${id}`).classList.toggle('open');
@@ -853,6 +923,12 @@ function clearAll() {
 function addHistory(q) {
   history = [q, ...history.filter(x => x !== q)].slice(0, 10);
   try { sessionStorage.setItem('fivet_history', JSON.stringify(history)); } catch (_) {}
+  renderHistory();
+}
+
+function clearHistory() {
+  history = [];
+  try { sessionStorage.removeItem('fivet_history'); } catch (_) {}
   renderHistory();
 }
 
@@ -956,18 +1032,60 @@ function runTimeInfo() {
   };
 }
 
+// A section's text is made of subsections, each under a bar / TITLE / bar heading. A subsection that
+// holds only "[label]" + web address entries (plus an intro note before the first one) is a manual
+// link list: something to open by hand, not a finding.
+function splitSubsections(text) {
+  const lines = String(text).split('\n');
+  const isBar = l => /^={20,}$/.test(l) || /^-{20,}$/.test(l);
+  const out = [];
+  let cur = { title: null, lines: [] };
+  for (let i = 0; i < lines.length; i++) {
+    if (isBar(lines[i]) && i + 2 < lines.length && lines[i + 1].trim() && isBar(lines[i + 2])) {
+      out.push(cur);
+      cur = { title: lines[i + 1].trim(), lines: [lines[i], lines[i + 1], lines[i + 2]] };
+      i += 2;
+    } else cur.lines.push(lines[i]);
+  }
+  out.push(cur);
+  return out;
+}
+function isManualLinkBlock(sub) {
+  if (!sub.title) return false;
+  const body = sub.lines.slice(3);
+  const first = body.findIndex(l => /^\[[^\]]+\]\s*$/.test(l));
+  if (first < 0) return false;
+  const nextLine = body.slice(first + 1).find(l => l.trim() !== '');
+  if (!nextLine || !/^\s+https?:\/\//.test(nextLine)) return false;
+  return body.slice(first).every(l => l.trim() === '' || /^\[[^\]]+\]\s*$/.test(l) || /^\s/.test(l));
+}
+// Findings only: inside a section that has findings, drop the manual-link subsections and name them.
+function stripManualLinks(content) {
+  const subs = splitSubsections(content);
+  const dropped = subs.filter(isManualLinkBlock).map(x => x.title);
+  if (!dropped.length) return { content, omitted: [] };
+  const kept = subs.filter(x => !isManualLinkBlock(x)).map(x => x.lines.join('\n')).join('\n').replace(/\n{3,}/g, '\n\n');
+  return { content: kept, omitted: dropped };
+}
+
 // Everything the report shows, in one place, so the .txt file and the printed copy agree.
 function buildReport(mode) {
   const t = runTimeInfo();
   const sections = runMods.map(id => {
     const meta = allMeta[id] || { status: 'unavailable', sources: [], ran_at: null };
+    let content = allResults[id] != null ? allResults[id]
+        : 'No result was reported for this module. This is NOT a negative result.';
+    let omitted = [];
+    // A section "has findings" when it is LIVE DATA or PARTIAL. Links-only sections are listed by name instead.
+    if (mode === 'findings' && (meta.status === 'live' || meta.status === 'partial')) {
+      const r = stripManualLinks(content); content = r.content; omitted = r.omitted;
+    }
     return {
       id, name: modName(id),
       status: STATUS_WORD[meta.status] || 'NOT CLASSIFIED',
       ranAt: meta.ran_at,
       sources: sourcesSummary(meta),
-      content: allResults[id] != null ? allResults[id]
-        : 'No result was reported for this module. This is NOT a negative result.',
+      content, omitted,
     };
   });
   return {
@@ -984,7 +1102,14 @@ function buildReport(mode) {
 
 // "Findings only": header, source status and only the sections with live results or failures.
 // A section that returned only search links is listed by name, not printed.
-const FINDINGS_NOTE = 'Findings only. Sections that returned only search links are listed by name and not printed. Use the full report for those links.';
+const FINDINGS_NOTE = 'Findings only. Sections that returned only search links, and the manual-link subsections inside sections that have findings, are listed by name and not printed. Use the full report for those links.';
+function setReportMode(m) {
+  document.getElementById('reportMode').value = m === 'findings' ? 'findings' : 'full';
+  document.querySelectorAll('#reportSeg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === reportMode()));
+  document.getElementById('reportHint').textContent = reportMode() === 'findings'
+    ? 'Only live results and failures. Search-link sections and link lists are named, not printed.'
+    : 'Everything, including every search link.';
+}
 function reportMode() {
   const el = document.getElementById('reportMode');
   return el && el.value === 'findings' ? 'findings' : 'full';
@@ -1011,6 +1136,7 @@ function reportAsText(r) {
     o += `\n\n${s.name.toUpperCase()} - ${s.status}${s.ranAt ? ' - finished ' + finishedLine(s.ranAt) : ''}\n${'-'.repeat(30)}\n`;
     if (s.sources) o += s.sources + '\n\n';
     o += `${s.content}\n`;
+    if (s.omitted && s.omitted.length) o += `\nManual-link subsections not printed (use the full report): ${s.omitted.join('; ')}\n`;
   });
   if (findings) {
     const lo = r.sections.filter(isLinksOnly);
@@ -1202,6 +1328,7 @@ function pdfLayout(r) {
       blank = false;
       para(ln);
     });
+    if (s.omitted && s.omitted.length) { gap(6); para('Manual-link subsections not printed (use the full report): ' + s.omitted.join('; '), { size: 8 }); }
   });
   if (findings) {
     const lo = r.sections.filter(isLinksOnly);
@@ -1495,6 +1622,7 @@ async function logout() {
     }
   } catch(e) {}
   sessionStorage.removeItem('fivet_auth');
+  clearHistory();   // search history names real people: erase it when the investigator logs out
   currentUser = null;
   isAdmin = false;
   authToken = null;
@@ -1510,7 +1638,7 @@ async function showAuditLog() {
   win.document.write('<h1>◎ FIVE T // AUDIT LOG</h1>');
   win.document.write('<p style="color:#4a6070;font-size:11px;margin-bottom:16px" id="loadingMsg">Loading from server...</p>');
   win.document.write('<div id="auditWarn"></div>');
-  win.document.write('<div class="filterbar"><input id="userFilter" placeholder="Filter by user..." onkeyup="filterAuditTable()"/><select id="actionFilter" onchange="filterAuditTable()"><option value="">All Actions</option><option value="LOGIN_SUCCESS">Logins</option><option value="LOGOUT">Logouts</option><option value="SEARCH">Searches</option><option value="LOGIN_FAILED">Failed Logins</option><option value="EXPORT_TXT">Exports (.txt)</option><option value="PRINT_REPORT">Prints / PDF</option><option value="AI_ANALYSIS">AI analysis</option></select></div>');
+  win.document.write('<div class="filterbar"><input id="userFilter" placeholder="Filter by user..." onkeyup="filterAuditTable()"/><select id="actionFilter" onchange="filterAuditTable()"><option value="">All Actions</option><option value="LOGIN_SUCCESS">Logins</option><option value="LOGOUT">Logouts</option><option value="SEARCH">Searches</option><option value="LOGIN_FAILED">Failed Logins</option><option value="EXPORT_TXT">Exports (.txt)</option><option value="PRINT_REPORT">Prints / PDF</option><option value="PHOTO_UPLOAD">PHOTO_UPLOAD</option><option value="AI_ANALYSIS">AI analysis</option></select></div>');
   win.document.write('<table id="auditTable"><thead><tr><th>TIMESTAMP (UTC)</th><th>USER</th><th>ACTION</th><th>DETAIL</th><th>TARGET</th><th>IP</th></tr></thead><tbody id="auditBody"></tbody></table>');
   win.document.write('</body></html>');
   win.document.close();
@@ -1548,7 +1676,7 @@ async function showAuditLog() {
       renderRows(filtered);
     };
     function renderRows(entries) {
-      const cls = (action) => action.includes('SUCCESS') ? 'login' : action === 'LOGOUT' ? 'logout' : action === 'SEARCH' ? 'search' : ['EXPORT_TXT','PRINT_REPORT','AI_ANALYSIS'].includes(action) ? 'report' : 'failed';
+      const cls = (action) => action.includes('SUCCESS') ? 'login' : action === 'LOGOUT' ? 'logout' : action === 'SEARCH' ? 'search' : ['EXPORT_TXT','PRINT_REPORT','AI_ANALYSIS','PHOTO_UPLOAD'].includes(action) ? 'report' : 'failed';
       const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c =>
         ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
       tbody.innerHTML = entries.map(e =>

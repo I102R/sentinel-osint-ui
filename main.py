@@ -14,6 +14,9 @@ from datetime import datetime
 
 app = Flask(__name__)
 app.config['PROPAGATE_EXCEPTIONS'] = True
+# Hard ceiling on any request body (photo upload is capped at 10 MB, plus form overhead).
+UPLOAD_MAX_BYTES = 10 * 1024 * 1024
+app.config['MAX_CONTENT_LENGTH'] = UPLOAD_MAX_BYTES + 512 * 1024
 
 from werkzeug.middleware.proxy_fix import ProxyFix
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
@@ -1824,6 +1827,139 @@ def module_people_search(target, job_id, dob="", ssn="", oln="", extra=None):
 # MODULE: PUBLIC RECORDS
 # ══════════════════════════════════════════════════════════════════════════════
 
+# ── Crash-case sources (Round 3) ──────────────────────────────────────────────
+# Every URL below was opened and confirmed to load on an official government site before it was added.
+TX_COURT_LINKS = [
+    ("Texas appellate courts case search (Supreme Court, CCA, courts of appeals)", "https://search.txcourts.gov/CaseSearch.aspx?coa=cossup&s=c"),
+    ("Harris County District Clerk - civil case search (offers a sign-in; a free account may be needed for documents)",    "https://www.hcdistrictclerk.com/Edocs/Public/Search.aspx"),
+    ("Dallas County District Clerk - civil, family and juvenile", "https://www.dallascounty.org/government/district-clerk/civil-section.php"),
+    ("Travis County - online court records (Odyssey portal; offers Register / Sign In, a free account may be needed)", "https://odysseyweb.traviscountytx.gov/Portal/"),
+    ("El Paso County - civil search (Odyssey public access)", "https://apps.epcountytx.gov/odysseyCrsPublic/CivilFamilyProbateCase"),
+    ("Lubbock County - online access to court records",     "https://www.lubbockcounty.gov/government/county_clerk/civil/online_access_to_court_records.php"),
+]
+TX_COURT_NOTE = ("Texas trial courts are searched county by county. Only the counties listed here were confirmed. "
+                 "Tarrant, Bexar, Midland and Ector, and the statewide re:SearchTX, were not confirmed, so search those by hand.")
+TDCJ_LINK = ("TDCJ Inmate Search (Texas prison system)", "https://inmate.tdcj.texas.gov/InmateSearch/start.action")
+TX_REGULATOR_LINKS = [
+    ("TDI license lookup (Texas Department of Insurance)", "https://www.tdi.texas.gov/agent/agent-lookup.html"),
+    ("TxDMV motor carriers",                               "https://www.txdmv.gov/motor-carriers"),
+    ("TxMCCS motor carrier credentialing (TxDMV)",         "https://txmccs.txdmv.gov/"),
+]
+NM_REGULATOR_LINKS = [
+    ("NM insurance license lookup (Office of the Superintendent of Insurance)", "https://www.osi.state.nm.us/en/insurance-professionals/license-status-verification/"),
+    ("NM motor carriers (Public Regulation Commission, Transportation)",        "https://www.nmprc.state.nm.us/transportation/"),
+    ("NM commercial vehicles and motor carrier compliance (MVD)",               "https://www.mvd.newmexico.gov/commercial/commercial-vehicles/"),
+]
+
+
+def nppes_lookup(lines, first, last, states):
+    """Live provider lookup against the free CMS NPPES API (no key). One call per state. Anything that fails
+    is said plainly; an empty answer is never presented as proof the provider does not exist."""
+    lines.append("=" * 50)
+    lines.append("NPI REGISTRY (CMS NPPES) - LIVE LOOKUP")
+    lines.append("=" * 50)
+    lines.append("")
+    lines.append("Provider registry match, confirm identity. A match is a name match only.")
+    lines.append("")
+    if not (first and last):
+        lines.append("Not run: it needs both a first and a last name. Use the NPPES link below by hand.")
+        lines.append("")
+        return
+    for st in states:
+        q = urllib.parse.urlencode({"version": "2.1", "first_name": first, "last_name": last,
+                                    "state": st, "limit": 10})
+        try:
+            data = http_get_json("https://npiregistry.cms.hhs.gov/api/?" + q, timeout=12)
+        except Exception as e:
+            source_unavailable(lines, f"NPI Registry ({st})", e,
+                               "Use the NPPES link below by hand.")
+            continue
+        if data.get("Errors"):
+            record_unusable("npiregistry.cms.hhs.gov", "the registry rejected the request")
+            lines.append(f"[!] NPI Registry ({st}): the registry rejected the request. This is NOT a negative result.")
+            lines.append("")
+            continue
+        results = data.get("results") or []
+        if not results:
+            record_unusable("npiregistry.cms.hhs.gov", f"no match returned in {st}")
+            lines.append(f"NPI Registry ({st}): no match returned for {first} {last}. This is not proof the person is not a")
+            lines.append("provider: the registry lists only enumerated providers and matches names exactly.")
+            lines.append("")
+            continue
+        lines.append(f"NPI Registry ({st}): {len(results)} provider registry match(es), confirm identity")
+        lines.append("")
+        for r in results:
+            b = r.get("basic", {}) or {}
+            nm = " ".join(x for x in (b.get("first_name"), b.get("last_name")) if x)
+            cred = b.get("credential")
+            lines.append(f"  NPI {r.get('number', '?')}  {nm}{', ' + cred if cred else ''}")
+            tax = next((t for t in (r.get("taxonomies") or []) if t.get("primary")), None) or \
+                  next(iter(r.get("taxonomies") or []), None)
+            if tax:
+                lines.append(f"    Specialty: {tax.get('desc', 'not listed')}")
+            addr = next((a for a in (r.get("addresses") or []) if a.get("address_purpose") == "LOCATION"), None) or \
+                   next(iter(r.get("addresses") or []), None)
+            if addr:
+                lines.append(f"    Practice location: {addr.get('address_1', '')}, {addr.get('city', '')}, "
+                             f"{addr.get('state', '')} {str(addr.get('postal_code', ''))[:5]}")
+                if addr.get("telephone_number"):
+                    lines.append(f"    Phone: {addr['telephone_number']}")
+            lines.append(f"    Registry record: https://npiregistry.cms.hhs.gov/provider-view/{r.get('number', '')}")
+            lines.append("")
+
+
+def parse_carrier_target(target):
+    """Work out what an investigator typed: a USDOT number, an MC/MX number, a bare number or a carrier name."""
+    t = (target or "").strip()
+    m = re.fullmatch(r"(?i)\s*(?:us\s*)?dot\s*(?:#|no\.?|number)?[\s:-]*(\d{1,8})\s*", t)
+    if m:
+        return "usdot", m.group(1), t
+    m = re.fullmatch(r"(?i)\s*(mc|mx|ff)\s*(?:#|no\.?|number)?[\s:-]*(\d{1,8})\s*", t)
+    if m:
+        return "mc", m.group(2), t
+    if re.fullmatch(r"\d{1,8}", t):
+        return "number", t, t
+    return "name", t, t
+
+
+def module_crash_sources(target, job_id, dob="", ssn="", oln="", extra=None):
+    emit(job_id, "module_start", {"module": "crash_sources"})
+    lines = []
+    register_partial(job_id, "crash_sources", lines)
+    kind, val, raw = parse_carrier_target(target)
+    lines.append(f"TARGET: {raw}")
+    lines.append("All links. No live lookup is made here, so nothing in this section is a finding.")
+    lines.append("")
+    safer = "https://safer.fmcsa.dot.gov/query.asp?searchtype=ANY&query_type=queryCarrierSnapshot&query_param={p}&query_string={q}"
+    seen = set()
+    q = urllib.parse.quote_plus(val)
+    if kind == "usdot":
+        trucking = [(f"FMCSA SAFER Company Snapshot - USDOT {val} (opens the carrier)", safer.format(p="USDOT", q=q))]
+        what = f"USDOT {val}"
+    elif kind == "mc":
+        trucking = [(f"FMCSA SAFER Company Snapshot - MC {val} (opens the carrier)", safer.format(p="MC_MX", q=q))]
+        what = f"MC {val}"
+    elif kind == "number":
+        trucking = [(f"FMCSA SAFER Company Snapshot - read {val} as a USDOT number", safer.format(p="USDOT", q=q)),
+                    (f"FMCSA SAFER Company Snapshot - read {val} as an MC number", safer.format(p="MC_MX", q=q))]
+        what = f"number {val} (USDOT or MC: check that the carrier name matches)"
+    else:
+        trucking = [("FMCSA SAFER Company Snapshot - name search (opens a list of matches)", safer.format(p="NAME", q=q))]
+        what = f"carrier name {val}"
+    trucking.append(("FMCSA Licensing & Insurance - carrier search (insurance on file, authority)",
+                     "https://li-public.fmcsa.dot.gov/LIVIEW/pkg_carrquery.prc_carrlist"))
+    emit_section(lines, "TRUCKING - FMCSA (federal, free, no account)", trucking, seen,
+                 note=(f"Searching: {what}. SAFER links open the carrier directly. The Licensing & Insurance page cannot be "
+                       "opened pre-filled and shows a CAPTCHA (no account): type the USDOT, MC number or name there. "
+                       "A name search can match several carriers, so check the address and USDOT number."))
+    emit_section(lines, "TEXAS - REGULATORS", TX_REGULATOR_LINKS, seen)
+    emit_section(lines, "TEXAS - COURT RECORDS", TX_COURT_LINKS, seen, note=TX_COURT_NOTE)
+    emit_section(lines, "NEW MEXICO - REGULATORS", NM_REGULATOR_LINKS, seen)
+    result = "\n".join(lines)
+    emit(job_id, "module_done", {"module": "crash_sources", "result": result})
+    return result
+
+
 def module_public_records(target, job_id, dob="", ssn="", oln="", extra=None):
     emit(job_id, "module_start", {"module": "public_records"})
     p = resolve_person(target, extra)
@@ -1914,6 +2050,11 @@ def module_public_records(target, job_id, dob="", ssn="", oln="", extra=None):
         ("NamUs Missing Persons",    "https://www.namus.gov/MissingPersons/Search#/results"),
     ]
     emit_section(lines, "VITAL RECORDS & GENEALOGY", vital, seen)
+
+    if not state or state.upper() == "TX":
+        emit_section(lines, "TEXAS - COURT AND PRISON RECORDS", TX_COURT_LINKS + [TDCJ_LINK], seen, note=TX_COURT_NOTE)
+
+    nppes_lookup(lines, first, last, [state.upper()] if state else ["NM", "TX"])
 
     licenses = [
         ("NM License Lookup",        "https://www.rld.nm.gov/licensing-and-regulation/"),
@@ -2882,6 +3023,46 @@ def read_exif_summary(img_bytes):
     return "ok", out
 
 
+def exif_report_lines(img_bytes, allow_exiftool=True):
+    """The EXIF text shown under AUTOMATED METADATA EXTRACTION. One function so a photo fetched from a
+    URL and a photo uploaded by an investigator read the same. With allow_exiftool False nothing is
+    ever written to disk (uploads), and the fallback is skipped with a plain statement."""
+    lines = []
+    ex_state, ex_lines = read_exif_summary(img_bytes)
+    if ex_state == "ok":
+        lines.append("Source: ExifRead (built-in EXIF reader)")
+        lines.append("")
+        lines.extend(ex_lines)
+    elif ex_state == "none":
+        lines.append("No EXIF metadata found in this file.")
+        lines.append("Social media and messaging apps usually strip EXIF, so this is common and does not")
+        lines.append("mean the original photo had none. Ask for the original file from the source.")
+        lines.append("")
+        lines.append("Metadata can be edited or stripped. Treat as a lead and preserve the original file.")
+    elif not allow_exiftool:
+        lines.append("The built-in EXIF reader could not read this file, so no metadata was extracted.")
+        lines.append("This is not a finding. Run the original file through one of the EXIF tools listed in the")
+        lines.append("Photo & Video Forensics section.")
+    elif not tool_available("exiftool"):
+        lines.append("exiftool is NOT installed on this server, so no metadata was extracted.")
+        lines.append("This is not a finding. Download the image and run it through the EXIF tools above.")
+    else:
+        with tempfile.NamedTemporaryFile(suffix=".img", delete=False) as tf:
+            tf.write(img_bytes)
+            img_path = tf.name
+        try:
+            out, _, _ = run_cmd(["exiftool", img_path], timeout=15)
+        finally:
+            try:
+                os.remove(img_path)
+            except OSError:
+                pass
+        out = "\n".join(out.splitlines()[:40])
+        lines.append(out if out else "No metadata found in this file. The image may have had its metadata stripped. "
+                                  "This covers only this file and is not proof the original had none.")
+    return ex_state, lines
+
+
 def module_photo_forensics(target, job_id, dob="", ssn="", oln="", extra=None):
     emit(job_id, "module_start", {"module": "photo_forensics"})
     from urllib.parse import quote
@@ -2975,34 +3156,7 @@ def module_photo_forensics(target, job_id, dob="", ssn="", oln="", extra=None):
         lines.append("")
         try:
             img_bytes = fetch_public_bytes(target, max_bytes=10 * 1024 * 1024, timeout=15)
-            ex_state, ex_lines = read_exif_summary(img_bytes)
-            if ex_state == "ok":
-                lines.append("Source: ExifRead (built-in EXIF reader)")
-                lines.append("")
-                lines.extend(ex_lines)
-            elif ex_state == "none":
-                lines.append("No EXIF metadata found in this file.")
-                lines.append("Social media and messaging apps usually strip EXIF, so this is common and does not")
-                lines.append("mean the original photo had none. Ask for the original file from the source.")
-                lines.append("")
-                lines.append("Metadata can be edited or stripped. Treat as a lead and preserve the original file.")
-            elif not tool_available("exiftool"):
-                lines.append("exiftool is NOT installed on this server, so no metadata was extracted.")
-                lines.append("This is not a finding. Download the image and run it through the EXIF tools above.")
-            else:
-                with tempfile.NamedTemporaryFile(suffix=".img", delete=False) as tf:
-                    tf.write(img_bytes)
-                    img_path = tf.name
-                try:
-                    out, _, _ = run_cmd(["exiftool", img_path], timeout=15)
-                finally:
-                    try:
-                        os.remove(img_path)
-                    except OSError:
-                        pass
-                out = "\n".join(out.splitlines()[:40])
-                lines.append(out if out else "No metadata found in this file. The image may have had its metadata stripped. "
-                                         "This covers only this file and is not proof the original had none.")
+            lines.extend(exif_report_lines(img_bytes, allow_exiftool=True)[1])
         except ValueError as e:
             lines.append(f"Image not fetched: {e}.")
         except Exception as e:
@@ -4424,6 +4578,7 @@ MODULE_MAP = {
     "plate_lookup":      module_plate_lookup,
     "geolocation":       module_geolocation,
     "business":          module_business,
+    "crash_sources":     module_crash_sources,
     "whois":             module_whois,
     "dns":               module_dns,
     "nmap":              module_nmap,
@@ -4953,6 +5108,69 @@ def audit_event():
     log_auth_event(session["username"], action, detail, _client_ip(),
                    name=session.get("name", ""), target=target)
     return jsonify({"success": True})
+
+
+def sniff_image_kind(b):
+    """What kind of image these bytes are, judged by content and never by file name. None if not an image."""
+    if b[:3] == b"\xff\xd8\xff":
+        return "JPEG"
+    if b[:8] == b"\x89PNG\r\n\x1a\n":
+        return "PNG"
+    if b[:4] in (b"II*\x00", b"MM\x00*"):
+        return "TIFF"
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        return "WEBP"
+    if b[4:8] == b"ftyp" and b[8:12] in (b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm",
+                                          b"hevs", b"mif1", b"msf1"):
+        return "HEIC"
+    return None
+
+
+@app.errorhandler(413)
+def _too_large(_e):
+    return jsonify({"error": "That file is larger than the 10 MB limit. Nothing was read or stored."}), 413
+
+
+@app.route("/api/photo/exif", methods=["POST"])
+def photo_exif():
+    """Read EXIF from an uploaded image. The file is read in memory, used once and dropped: it is never
+    written to disk, and neither the file nor its name is logged."""
+    session = verify_session_token(str(request.form.get("token", "")))
+    if not session:
+        return jsonify({"error": "Authentication required"}), 401
+    f = request.files.get("file")
+    if f is None:
+        return jsonify({"error": "No file was received."}), 400
+    data = f.stream.read(UPLOAD_MAX_BYTES + 1)
+    f.close()
+    if len(data) > UPLOAD_MAX_BYTES:
+        return jsonify({"error": "That file is larger than the 10 MB limit. Nothing was read or stored."}), 413
+    if not data:
+        return jsonify({"error": "The file is empty."}), 400
+    kind = sniff_image_kind(data[:16])
+    if not kind:
+        return jsonify({"error": "That file is not a recognized image (JPEG, PNG, HEIC, TIFF or WEBP). "
+                                 "It was judged by its contents, not its name. Nothing was read or stored."}), 415
+    case_no = clean_case_no(request.form.get("case_no", ""))
+    log_auth_event(session["username"], "PHOTO_UPLOAD",
+                   f"Image uploaded for EXIF read ({kind}, {len(data)} bytes) | Case={case_no or 'none'} "
+                   "| file and file name not stored",
+                   _client_ip(), name=session.get("name", ""))
+    out = ["PHOTO UPLOAD - EXIF READ", "=" * 50, "",
+           f"Uploaded image type (by content): {kind}", f"Size: {len(data)} bytes",
+           "The file was read in memory and discarded. It is not stored on the server.", ""]
+    try:
+        ex_state, ex_lines = exif_report_lines(data, allow_exiftool=False)
+        out.extend(ex_lines)
+        # ok / none: the file was read. Anything else: the reader could not read it, which is not a finding.
+        ok = ex_state in ("ok", "none")
+        status = "live" if ok else "unavailable"
+    except Exception as e:
+        log_err("photo upload EXIF", e)
+        out.append(f"[!] The EXIF read failed ({short_err(e)}). This is NOT a negative result.")
+        status, ok = "unavailable", False
+    return jsonify({"result": "\n".join(out), "status": status, "ok": ok,
+                    "ran_at": datetime.utcnow().isoformat(timespec="seconds") + "Z"})
 
 
 ALLOWED_TYPES = {"PERSON", "COMPANY", "DOMAIN", "IP", "EMAIL", "USERNAME", "PHONE", "PLATE", "LOCATION"}
