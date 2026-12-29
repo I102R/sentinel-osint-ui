@@ -1914,7 +1914,7 @@ def parse_carrier_target(target):
     m = re.fullmatch(r"(?i)\s*(?:us\s*)?dot\s*(?:#|no\.?|number)?[\s:-]*(\d{1,8})\s*", t)
     if m:
         return "usdot", m.group(1), t
-    m = re.fullmatch(r"(?i)\s*(mc|mx|ff)\s*(?:#|no\.?|number)?[\s:-]*(\d{1,8})\s*", t)
+    m = re.fullmatch(r"(?i)\s*(mc|mx)\s*(?:#|no\.?|number)?[\s:-]*(\d{1,8})\s*", t)
     if m:
         return "mc", m.group(2), t
     if re.fullmatch(r"\d{1,8}", t):
@@ -1933,25 +1933,49 @@ def module_crash_sources(target, job_id, dob="", ssn="", oln="", extra=None):
     safer = "https://safer.fmcsa.dot.gov/query.asp?searchtype=ANY&query_type=queryCarrierSnapshot&query_param={p}&query_string={q}"
     seen = set()
     q = urllib.parse.quote_plus(val)
+    confirm = "Confirm the legal name and address against the crash report or the vehicle before relying on this."
+    both_warning = ("These open two different companies. Confirm the legal name and address against the crash report "
+                    "or the vehicle before relying on either.")
+    # (label, url, is_safer). Only SAFER links carry the confirm-the-name line.
     if kind == "usdot":
-        trucking = [(f"FMCSA SAFER Company Snapshot - USDOT {val} (opens the carrier)", safer.format(p="USDOT", q=q))]
+        links = [(f"FMCSA SAFER Company Snapshot - USDOT {val}", safer.format(p="USDOT", q=q), True)]
         what = f"USDOT {val}"
+        warn = ""
     elif kind == "mc":
-        trucking = [(f"FMCSA SAFER Company Snapshot - MC {val} (opens the carrier)", safer.format(p="MC_MX", q=q))]
+        links = [(f"FMCSA SAFER Company Snapshot - MC {val}", safer.format(p="MC_MX", q=q), True)]
         what = f"MC {val}"
+        warn = ""
     elif kind == "number":
-        trucking = [(f"FMCSA SAFER Company Snapshot - read {val} as a USDOT number", safer.format(p="USDOT", q=q)),
-                    (f"FMCSA SAFER Company Snapshot - read {val} as an MC number", safer.format(p="MC_MX", q=q))]
-        what = f"number {val} (USDOT or MC: check that the carrier name matches)"
+        links = [("If this is a USDOT number: FMCSA SAFER Company Snapshot", safer.format(p="USDOT", q=q), True),
+                 ("If this is an MC number: FMCSA SAFER Company Snapshot", safer.format(p="MC_MX", q=q), True)]
+        what = f"bare number {val}, not stated as USDOT or MC"
+        warn = both_warning
     else:
-        trucking = [("FMCSA SAFER Company Snapshot - name search (opens a list of matches)", safer.format(p="NAME", q=q))]
+        links = [("FMCSA SAFER Company Snapshot - name search (opens a list of matches)", safer.format(p="NAME", q=q), True)]
         what = f"carrier name {val}"
-    trucking.append(("FMCSA Licensing & Insurance - carrier search (insurance on file, authority)",
-                     "https://li-public.fmcsa.dot.gov/LIVIEW/pkg_carrquery.prc_carrlist"))
-    emit_section(lines, "TRUCKING - FMCSA (federal, free, no account)", trucking, seen,
-                 note=(f"Searching: {what}. SAFER links open the carrier directly. The Licensing & Insurance page cannot be "
-                       "opened pre-filled and shows a CAPTCHA (no account): type the USDOT, MC number or name there. "
-                       "A name search can match several carriers, so check the address and USDOT number."))
+        warn = ""
+    links.append(("FMCSA Licensing & Insurance - carrier search (insurance on file, authority)",
+                  "https://li-public.fmcsa.dot.gov/LIVIEW/pkg_carrquery.prc_carrlist", False))
+    lines.append("=" * 50)
+    lines.append("TRUCKING - FMCSA (federal, free, no account)")
+    lines.append("=" * 50)
+    lines.append("")
+    lines.append(f"Searching: {what}. SAFER links open the carrier directly. The Licensing & Insurance page cannot be "
+                 "opened pre-filled and shows a CAPTCHA (no account): type the USDOT, MC number or name there. "
+                 "A name search can match several carriers, so check the address and USDOT number.")
+    lines.append("")
+    if warn:
+        lines.append("WARNING: " + warn)
+        lines.append("")
+    for label, url, is_safer in links:
+        if url in seen:
+            continue
+        seen.add(url)
+        lines.append(f"[{label}]")
+        lines.append(f"  {url}")
+        if is_safer:
+            lines.append(f"  {confirm}")
+        lines.append("")
     emit_section(lines, "TEXAS - REGULATORS", TX_REGULATOR_LINKS, seen)
     emit_section(lines, "TEXAS - COURT RECORDS", TX_COURT_LINKS, seen, note=TX_COURT_NOTE)
     emit_section(lines, "NEW MEXICO - REGULATORS", NM_REGULATOR_LINKS, seen)
