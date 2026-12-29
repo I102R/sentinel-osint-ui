@@ -87,6 +87,12 @@ aside{width:230px;border-right:1px solid var(--border);padding:14px 12px;display
 .card-status.done{color:var(--accent3);}
 .card-status.error{color:var(--danger);}
 .card-status.partial{color:var(--warn);}
+.card-status.live{color:var(--accent3);}
+.card-status.links{color:#4fc3f7;}
+.card-status.unavailable{color:var(--danger);}
+.card.links{border-left-color:#4fc3f7;}
+.card-sources{font-family:'Share Tech Mono',monospace;font-size:10px;color:var(--dim);line-height:1.6;margin-bottom:8px;padding-bottom:8px;border-bottom:1px dashed var(--border);word-break:break-word;}
+.run-summary{font-family:'Share Tech Mono',monospace;font-size:11px;color:var(--dim);padding:10px 12px;border:1px solid var(--border);border-radius:4px;margin-bottom:10px;line-height:1.7;}
 .card-content a{color:#4fc3f7;text-decoration:underline;word-break:break-all;}
 .card-content a:visited{color:#b39ddb;}
 .card-toggle{color:var(--dim);font-size:11px;transition:transform .2s;}
@@ -177,7 +183,7 @@ select.idf{cursor:pointer;}
         <div class="stat-grid">
           <div class="stat-box"><div class="stat-num" id="sQueries">0</div><div class="stat-lbl">Queries</div></div>
           <div class="stat-box"><div class="stat-num" id="sMods">0</div><div class="stat-lbl">Modules</div></div>
-          <div class="stat-box"><div class="stat-num" id="sFindings">0</div><div class="stat-lbl">Results</div></div>
+          <div class="stat-box"><div class="stat-num" id="sFindings">0</div><div class="stat-lbl">Live Sources</div></div>
           <div class="stat-box"><div class="stat-num" id="sTime">-</div><div class="stat-lbl">Last Run</div></div>
         </div>
       </div>
@@ -190,6 +196,9 @@ select.idf{cursor:pointer;}
           </div>
           <button class="run-btn" id="runBtn" onclick="runInvestigation()">▶ INVESTIGATE</button>
           <button class="clr-btn" onclick="clearAll()">CLR</button>
+        </div>
+        <div class="idf-row" style="margin-top:6px;">
+          <input id="caseInput" class="idf" type="text" maxlength="40" placeholder="Case / matter no. (optional; printed on the report and recorded in the audit log)" autocomplete="off"/>
         </div>
         <div id="identifierRow" autocomplete="off" style="display:none;margin-top:8px;">
           <div class="idf-grp">Name parts (optional - override quick-entry box; paternal = primary surname)</div>
@@ -257,11 +266,12 @@ select.idf{cursor:pointer;}
       <div style="margin-top:auto;display:flex;flex-direction:column;gap:8px;">
         <button class="ai-btn" id="aiBtn" onclick="analyzeWithAI()" disabled>⚡ ANALYZE WITH AI</button>
         <button class="exp-btn" id="expBtn" onclick="exportReport()" disabled>⬇ EXPORT</button>
+        <button class="exp-btn" id="printBtn" onclick="printReport()" disabled>🖨 PRINT / PDF</button>
         <div style="font-family:Share Tech Mono,monospace;font-size:9px;color:var(--dim);text-align:center;line-height:1.7;margin-top:4px;">
           Parallel execution<br>
           22 OSINT modules<br>
           Verified free tools<br>
-          Export to .txt
+          Export to .txt or print
         </div>
       </div>
     </div>
@@ -276,13 +286,28 @@ let targetType = 'PERSON';
 let activeModIds = new Set();
 let running = false;
 let allResults = {};
+// What each module said about itself (status, sources, time) and what this run was.
+let allMeta = {};
+let runMods = [];
+let lastJobId = '';
+let runStartedAt = null;
+let runStartedFrom = 'browser';   // 'server' once the server gives the start time
+let runVersions = null;           // { commit, sherlock } as reported by the server for this run
+let runCase = '';
+let runOln = '';                  // kept only so it can be removed from the "Analyze with AI" text
+let runTarget = '';
+let runType = '';
+let runIdentifiers = [];
 // Search history names real people, so it lives in sessionStorage (cleared when the
 // tab closes) and never in localStorage on a shared or personal machine.
 let history = [];
 try { history = JSON.parse(sessionStorage.getItem('fivet_history') || '[]'); } catch (_) { history = []; }
 try { localStorage.removeItem('fivet_history'); localStorage.removeItem('fivet_audit'); } catch (_) {}
-let stats = { queries: 0, findings: 0 };
-try { stats = JSON.parse(localStorage.getItem('fivet_stats') || '{"queries":0,"findings":0}'); } catch (_) {}
+// "live" counts modules where at least one live source answered. It is a count of
+// sources, not of people or records found.
+let stats = { queries: 0, live: 0 };
+try { stats = JSON.parse(localStorage.getItem('fivet_stats') || '{"queries":0,"live":0}'); } catch (_) {}
+stats.live = Number(stats.live) || 0;
 
 function escapeHtml(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
@@ -448,9 +473,20 @@ async function runInvestigation() {
 
   running = true;
   allResults = {};
+  allMeta = {};
+  lastJobId = '';
+  runStartedAt = new Date();       // replaced by the server's own start time when it answers
+  runStartedFrom = 'browser';
+  runVersions = null;
+  runCase = cleanCaseNo(document.getElementById('caseInput')?.value);
+  runOln = (document.getElementById('olnInput')?.value || '').trim();
+  runTarget = query;
+  runType = targetType;
+  runIdentifiers = personFieldLines();
   document.getElementById('runBtn').disabled = true;
   document.getElementById('runBtn').textContent = '⏳ RUNNING';
   document.getElementById('expBtn').disabled = true;
+  document.getElementById('printBtn').disabled = true;
   document.getElementById('aiBtn').disabled = true;
 
   addHistory(query);
@@ -460,6 +496,7 @@ async function runInvestigation() {
   const resultsEl = document.getElementById('results');
   resultsEl.innerHTML = '';
   const mods = [...activeModIds];
+  runMods = mods;
   const modCards = {};
 
   setProgress(true, 0, 'LAUNCHING MODULES…');
@@ -478,9 +515,9 @@ async function runInvestigation() {
 
   try {
     const dob = document.getElementById('dobInput')?.value.trim() || '';
-    // The server only ever displays the first three digits, so never transmit the rest.
+    // Only the last four digits are ever transmitted or shown, never the full number.
     const ssnRaw = (document.getElementById('ssnInput')?.dataset.raw || '').trim();
-    const ssn = ssnRaw ? (ssnRaw.substring(0, 3) + '-**-****') : '';
+    const ssn = ssnRaw.length === 9 ? '***-**-' + ssnRaw.slice(-4) : '';
     const oln = document.getElementById('olnInput')?.value.trim() || '';
     const first = document.getElementById('firstInput')?.value.trim() || '';
     const middle = document.getElementById('middleInput')?.value.trim() || '';
@@ -493,7 +530,7 @@ async function runInvestigation() {
     const city = document.getElementById('cityInput')?.value.trim() || '';
     const state = document.getElementById('stateInput')?.value.trim() || '';
     const spanish = document.getElementById('spanishToggle')?.checked ? '1' : '';
-    const body = { target: query, type: targetType, modules: mods.join(','), dob, ssn, oln, first, middle, paternal, maternal, phone, email, username, employer, city, state, spanish, token: authToken || '' };
+    const body = { target: query, type: targetType, case_no: runCase, modules: mods.join(','), dob, ssn, oln, first, middle, paternal, maternal, phone, email, username, employer, city, state, spanish, token: authToken || '' };
     const res = await fetch(`${BACKEND}/api/investigate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -512,8 +549,15 @@ async function runInvestigation() {
       try { const j = await res.json(); if (j && j.error) msg = j.error; } catch (_) {}
       throw new Error(msg);
     }
-    const { job_id } = await res.json();
+    const started = await res.json();
+    const job_id = started.job_id;
     if (!job_id) throw new Error('No job ID returned by server.');
+    lastJobId = job_id;
+    // The server stamps the start with the same clock that stamps each source's finish time,
+    // so a source can never appear to finish before the search started.
+    const sd = started.started_at ? new Date(started.started_at) : null;
+    if (sd && !isNaN(sd.getTime())) { runStartedAt = sd; runStartedFrom = 'server'; }
+    runVersions = { commit: String(started.app_commit || ''), sherlock: String(started.sherlock_version || '') };
 
     let done = 0;
     const markFinished = (id) => {
@@ -537,13 +581,15 @@ async function runInvestigation() {
         if (event.type === 'module_start') {
           updateCard(modCards[d.module], 'running');
         } else if (event.type === 'module_done') {
-          updateCard(modCards[d.module], d.partial ? 'partial' : 'done', d.result);
+          updateCard(modCards[d.module], d.partial ? 'partial' : 'done', d.result, d);
           allResults[d.module] = d.result;
-          if (!d.partial && d.result && !/^\s*$/.test(d.result)) { stats.findings++; updateStats(); }
+          allMeta[d.module] = metaFrom(d);
+          if (d.live_ok > 0 && d.result && !/^\s*$/.test(d.result)) { stats.live++; updateStats(); }
           markFinished(d.module);
         } else if (event.type === 'module_error') {
-          updateCard(modCards[d.module], 'error', d.message);
+          updateCard(modCards[d.module], 'error', d.message, d);
           allResults[d.module] = 'MODULE ERROR: ' + (d.message || 'unknown') + ' (NOT a negative result)';
+          allMeta[d.module] = metaFrom(Object.assign({}, d, { status: 'unavailable' }));
           markFinished(d.module);
         } else if (event.type === 'done') {
           streamEnded = true;
@@ -592,6 +638,7 @@ async function runInvestigation() {
   // Any card still waiting never reported back: stop the spinner and say so plainly.
   mods.forEach(id => {
     if (!finished.has(id) && modCards[id]) {
+      allMeta[id] = { status: 'unavailable', sources: [], ran_at: null, live_ok: 0 };
       updateCard(modCards[id], 'error', runFailed
         ? 'NO RESULT: the run did not complete (see the error at the top). This is NOT a negative result.'
         : 'NO RESULT: this module did not report back. This is NOT a negative result.');
@@ -604,10 +651,12 @@ async function runInvestigation() {
   localStorage.setItem('fivet_stats', JSON.stringify(stats));
   setProgress(true, 100, runFailed ? 'RUN FAILED - see the error above' : `✓ COMPLETE - ${finished.size}/${mods.length} modules in ${elapsed}s`);
   setTimeout(() => setProgress(false), 3500);
+  renderRunSummary(resultsEl, mods);
 
   document.getElementById('runBtn').disabled = false;
   document.getElementById('runBtn').textContent = '▶ INVESTIGATE';
   document.getElementById('expBtn').disabled = false;
+  document.getElementById('printBtn').disabled = false;
   document.getElementById('aiBtn').disabled = false;
   running = false;
 }
@@ -624,6 +673,7 @@ function createCard(id, name, tag) {
       <span class="card-toggle open" id="ct-${id}">▼</span>
     </div>
     <div class="card-body open" id="cb-${id}">
+      <div class="card-sources" id="cx-${id}" style="display:none"></div>
       <div class="card-content" id="cc-${id}">Waiting to start…</div>
     </div>`;
   return el;
@@ -633,6 +683,7 @@ function createCard(id, name, tag) {
 // new tab. Built from text nodes and anchors (never innerHTML), and only http/https
 // addresses become links, so result text cannot inject markup or script.
 function linkifyInto(el, text) {
+  const doc = el.ownerDocument || document;   // also used for the print window
   el.textContent = '';
   const str = String(text == null ? '' : text);
   const re = /https?:\/\/[^\s<>"']+/g;
@@ -641,8 +692,8 @@ function linkifyInto(el, text) {
     let url = m[0];
     const trail = url.match(/[.,;:!?)\]}]+$/);   // punctuation that ends a sentence, not the address
     if (trail) url = url.slice(0, url.length - trail[0].length);
-    if (m.index > last) el.appendChild(document.createTextNode(str.slice(last, m.index)));
-    const a = document.createElement('a');
+    if (m.index > last) el.appendChild(doc.createTextNode(str.slice(last, m.index)));
+    const a = doc.createElement('a');
     a.href = url;
     a.target = '_blank';
     a.rel = 'noopener noreferrer';   // do not tell the destination site where the click came from
@@ -651,10 +702,60 @@ function linkifyInto(el, text) {
     last = m.index + url.length;
     re.lastIndex = last;
   }
-  if (last < str.length) el.appendChild(document.createTextNode(str.slice(last)));
+  if (last < str.length) el.appendChild(doc.createTextNode(str.slice(last)));
 }
 
-function updateCard(cardEl, state, content) {
+const STATUS_LABEL = { live: '✓ LIVE DATA', links: '↗ LINKS ONLY', partial: '⚠ PARTIAL', unavailable: '✗ UNAVAILABLE' };
+const STATUS_WORD = { live: 'LIVE DATA', links: 'LINKS ONLY', partial: 'PARTIAL', unavailable: 'UNAVAILABLE' };
+const STATUS_LEGEND = [
+  ['LIVE DATA', 'at least one live source answered. This does not mean a match was found.'],
+  ['LINKS ONLY', 'no live lookup was made. The section holds search links to open by hand.'],
+  ['PARTIAL', 'some lookups failed or ran out of time. Anything missing was NOT searched.'],
+  ['UNAVAILABLE', 'every lookup failed, or the module gave no result. This is NOT a negative result.'],
+];
+const LEADS_NOTE = 'These results are leads to be confirmed, not verified facts. Confirm each item against an original record before relying on it.';
+
+function metaFrom(d) {
+  return { status: d.status || 'unknown', sources: d.sources || [], ran_at: d.ran_at || null, live_ok: d.live_ok || 0 };
+}
+
+// One short phrase per source, e.g. "ipwho.is: FAILED (HTTP 429)".
+const TOOL_LABEL = { sherlock: 'Sherlock', sherlock_project: 'Sherlock', maigret: 'Maigret', holehe: 'Holehe',
+                     exiftool: 'ExifTool', whois: 'whois', dig: 'dig' };
+
+function sourceLine(s) {
+  const name = TOOL_LABEL[s.name] || s.name;
+  const why = s.why ? ` (${s.why})` : '';
+  if (s.state === 'live') return `${name}: answered`;
+  if (s.state === 'partial') {
+    // A tool that hit its time limit: say so in plain words.
+    const lim = /timed out after (\d+)s/.exec(s.why || '');
+    if (lim) return `${name}: ran, stopped at the ${lim[1]}s time limit. Anything it had not reached was NOT checked`;
+    const bad = (s.failed || 0) + (s.partial || 0);
+    return s.ok ? `${name}: ${s.ok} request(s) answered, ${bad} failed${why}`
+                : `${name}: started but did not finish${why}`;
+  }
+  return `${name}: FAILED${why}`;
+}
+
+function sourcesSummary(meta) {
+  if (!meta || meta.status === 'unknown') return '';
+  if (!meta.sources || !meta.sources.length) {
+    return meta.status === 'links' ? 'No live lookup was made. This section holds search links to open by hand.'
+                                   : 'No live source answered.';
+  }
+  return 'Live sources: ' + meta.sources.map(sourceLine).join('; ');
+}
+
+function showSources(id, meta) {
+  const box = document.getElementById(`cx-${id}`);
+  if (!box) return;
+  const txt = sourcesSummary(meta);
+  box.textContent = txt;
+  box.style.display = txt ? 'block' : 'none';
+}
+
+function updateCard(cardEl, state, content, meta) {
   if (!cardEl) return;
   const id = cardEl.id.replace('card-', '');
   cardEl.className = `card ${state}`;
@@ -664,17 +765,27 @@ function updateCard(cardEl, state, content) {
     statusEl.innerHTML = '<span class="spinner"></span> SCANNING';
     document.getElementById(`cc-${id}`).textContent = 'Running…';
   } else if (state === 'done') {
-    statusEl.innerHTML = '✓ DONE';
-    linkifyInto(document.getElementById(`cc-${id}`), content || 'No results.');
+    const st = meta && meta.status;
+    if (STATUS_LABEL[st]) {
+      statusEl.className = `card-status ${st}`;
+      statusEl.innerHTML = STATUS_LABEL[st];
+      cardEl.className = st === 'live' ? 'card done' : st === 'links' ? 'card links' : 'card error';
+    } else {
+      statusEl.innerHTML = '✓ DONE';
+    }
+    linkifyInto(document.getElementById(`cc-${id}`), content || 'This module returned no text. That is NOT a negative result.');
+    showSources(id, meta);
   } else if (state === 'partial') {
     // The module ran out of time but sent what it had. Shown as a warning, not as done.
     cardEl.className = 'card error';
     statusEl.className = 'card-status partial';
     statusEl.innerHTML = '⚠ PARTIAL';
     linkifyInto(document.getElementById(`cc-${id}`), content || 'Partial result.');
+    showSources(id, meta);
   } else if (state === 'error') {
     statusEl.innerHTML = '✗ NO RESULT';
     linkifyInto(document.getElementById(`cc-${id}`), content || 'Module failed.');
+    showSources(id, meta);
   }
 }
 
@@ -692,8 +803,16 @@ function setProgress(show, pct, label) {
 
 function clearAll() {
   allResults = {};
+  allMeta = {};
+  runMods = [];
+  lastJobId = '';
+  runVersions = null;
+  runCase = '';
+  runOln = '';
   activeModIds = new Set();
   document.getElementById('searchInput').value = '';
+  const caseBox = document.getElementById('caseInput');
+  if (caseBox) caseBox.value = '';
   clearIdentifiers();
   document.getElementById('results').innerHTML = `
     <div class="empty" id="emptyState">
@@ -713,6 +832,7 @@ function clearAll() {
   if (cfgBox) cfgBox.style.display = isAdmin ? 'block' : 'none';
   setProgress(false);
   document.getElementById('expBtn').disabled = true;
+  document.getElementById('printBtn').disabled = true;
   document.getElementById('aiBtn').disabled = true;
   renderModules();
 }
@@ -742,46 +862,239 @@ function renderHistory() {
 
 function updateStats() {
   document.getElementById('sQueries').textContent = stats.queries;
-  document.getElementById('sFindings').textContent = stats.findings;
+  document.getElementById('sFindings').textContent = stats.live;
   if (stats.lastTime) document.getElementById('sTime').textContent = stats.lastTime;
 }
 
 // Collect the optional person fields present in the identifier row as
 // "Label: value" strings (SSN masked). Shared by export and AI analysis.
-function personFieldLines() {
+function personFieldLines(forAI) {
   const g = id => document.getElementById(id)?.value.trim() || '';
-  const ssn = g('ssnInput');
+  const ssnRaw = (document.getElementById('ssnInput')?.dataset.raw || '').trim();
+  const ssn = ssnRaw.length === 9 ? '***-**-' + ssnRaw.slice(-4) : '';
   const pairs = [
     ['First', g('firstInput')], ['Middle', g('middleInput')],
     ['Paternal surname', g('paternalInput')], ['Maternal surname', g('maternalInput')],
     ['City', g('cityInput')], ['State', g('stateInput')],
     ['DOB', g('dobInput')],
-    ['SSN', ssn ? ssn.substring(0,3) + '-**-****' : ''],
+    ['SSN', ssn],
     ['OLN/DL', g('olnInput')],
     ['Phone', g('phoneInput')], ['Email', g('emailInput')],
     ['Username', g('usernameInput')], ['Employer', g('employerInput')],
   ];
-  return pairs.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`);
+  // The text sent to an outside AI never carries an SSN or a driver's license number.
+  return pairs.filter(([k, v]) => v && !(forAI && (k === 'SSN' || k === 'OLN/DL'))).map(([k, v]) => `${k}: ${v}`);
+}
+
+function modName(id) {
+  const m = ALL_MODULES.find(x => x.id === id);
+  return m ? m.name : id;
+}
+
+// One line under the cards: how many sections are real live data and how many are only links.
+function renderRunSummary(resultsEl, mods) {
+  const c = { live: 0, links: 0, partial: 0, unavailable: 0, unknown: 0 };
+  mods.forEach(id => {
+    const st = allMeta[id] && allMeta[id].status;
+    c[c[st] !== undefined ? st : 'unknown']++;
+  });
+  const box = document.createElement('div');
+  box.className = 'run-summary';
+  let t = `SOURCES: ${c.live} live data · ${c.partial} partial · ${c.links} links only · ${c.unavailable} unavailable.`;
+  if (c.unknown) t += ` ${c.unknown} not classified.`;
+  t += ' Links-only and unavailable sections are not findings. ' + LEADS_NOTE;
+  box.textContent = t;
+  resultsEl.insertBefore(box, resultsEl.firstChild);
+}
+
+// Case / matter number: letters, digits, spaces and . _ # / - only; at most 40 characters.
+function cleanCaseNo(v) {
+  return String(v || '').replace(/[^A-Za-z0-9 ._#\/-]/g, '').replace(/\s+/g, ' ').trim().slice(0, 40);
+}
+
+// A time as "local time with zone, then UTC", e.g. "Dec 28, 2026, 5:25:15 PM MST | UTC 2026-12-29T00:25:15Z".
+function whenLine(d, withZoneName) {
+  if (!(d instanceof Date) || isNaN(d.getTime())) return 'not recorded';
+  // Newer browsers put a narrow no-break space before AM/PM; use a plain space so copied text is clean.
+  const local = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'long' }).format(d).replace(/[\u202f\u00a0]/g, ' ');
+  const tz = (Intl.DateTimeFormat().resolvedOptions().timeZone) || '';
+  const utc = d.toISOString().replace(/\.\d+Z$/, 'Z');
+  return `${local}${withZoneName && tz ? ' (' + tz + ')' : ''} | UTC ${utc}`;
+}
+
+function finishedLine(iso) {
+  if (!iso) return 'not recorded';
+  return whenLine(new Date(iso), false);
+}
+
+// "FIVE T version: abc1234 (commit) | Sherlock 0.15.0", or an honest "not reported".
+function versionLine() {
+  const v = runVersions || {};
+  const commit = v.commit && v.commit !== 'unknown' ? `${v.commit} (commit)` : 'not reported by the server';
+  const sh = v.sherlock ? v.sherlock : 'not reported';
+  return `FIVE T version: ${commit} | Sherlock ${sh}`;
+}
+
+function runTimeInfo() {
+  return {
+    started: whenLine(runStartedAt || new Date(), true),
+    startedLabel: runStartedFrom === 'server' ? 'Search started' : 'Search started (browser clock)',
+    generated: whenLine(new Date(), true),
+  };
+}
+
+// Everything the report shows, in one place, so the .txt file and the printed copy agree.
+function buildReport() {
+  const t = runTimeInfo();
+  const sections = runMods.map(id => {
+    const meta = allMeta[id] || { status: 'unavailable', sources: [], ran_at: null };
+    return {
+      id, name: modName(id),
+      status: STATUS_WORD[meta.status] || 'NOT CLASSIFIED',
+      ranAt: meta.ran_at,
+      sources: sourcesSummary(meta),
+      content: allResults[id] != null ? allResults[id]
+        : 'No result was reported for this module. This is NOT a negative result.',
+    };
+  });
+  return {
+    target: runTarget, type: runType,
+    caseNo: runCase,
+    operator: currentUser ? `${currentUser.name || currentUser.username} (${currentUser.username || ''})` : 'unknown',
+    startedLabel: t.startedLabel, started: t.started, generated: t.generated,
+    jobId: lastJobId || 'not available',
+    version: versionLine(),
+    identifiers: runIdentifiers, sections,
+  };
+}
+
+function reportAsText(r) {
+  const bar = '='.repeat(50);
+  let o = `FIVE T OSINT REPORT\n${bar}\n`;
+  if (r.caseNo) o += `Case / matter no.: ${r.caseNo}\n`;
+  o += `Target: ${r.target}\nType: ${r.type}\n`;
+  o += `Run by: ${r.operator}\n`;
+  o += `${r.startedLabel}: ${r.started}\n`;
+  o += `Report generated: ${r.generated}\n`;
+  o += `Job ID: ${r.jobId}\n`;
+  r.identifiers.forEach(line => { o += line + '\n'; });
+  o += `${bar}\nNOTE: ${LEADS_NOTE}\n${bar}\n\nSOURCE STATUS\n${'-'.repeat(30)}\n`;
+  r.sections.forEach(s => { o += `${s.name}: ${s.status}\n`; });
+  o += '\nWhat the statuses mean:\n';
+  STATUS_LEGEND.forEach(([k, v]) => { o += `  ${k}: ${v}\n`; });
+  r.sections.forEach(s => {
+    o += `\n\n${s.name.toUpperCase()} - ${s.status}${s.ranAt ? ' - finished ' + finishedLine(s.ranAt) : ''}\n${'-'.repeat(30)}\n`;
+    if (s.sources) o += s.sources + '\n\n';
+    o += `${s.content}\n`;
+  });
+  o += `\n${bar}\n${LEADS_NOTE}\n${bar}\n${r.version}\n`;
+  if (r.caseNo) o += `Case / matter no.: ${r.caseNo}\n`;
+  return o;
+}
+
+// Tell the server what was done with a finished run, so the audit trail is complete.
+function logClientEvent(action) {
+  try {
+    fetch(`${BACKEND}/api/audit/event`, {
+      method: 'POST', keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: authToken || '', action, job_id: lastJobId, target: runTarget, case_no: runCase })
+    }).catch(() => {});
+  } catch (_) {}
 }
 
 function exportReport() {
-  const target = document.getElementById('searchInput').value.trim();
-  if (!Object.keys(allResults).length) return;
-  let r = `FIVE T OSINT REPORT\n${'='.repeat(50)}\nTarget: ${target}\nType: ${targetType}\nDate: ${new Date().toUTCString()}\n`;
-  personFieldLines().forEach(line => { r += line + '\n'; });
-  r += `${'='.repeat(50)}\n`;
-  Object.entries(allResults).forEach(([mod, content]) => {
-    r += `\n\n${mod.toUpperCase()}\n${'-'.repeat(30)}\n${content}\n`;
-  });
+  if (!Object.keys(allResults).length && !Object.keys(allMeta).length) return;
+  const r = buildReport();
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([r], { type: 'text/plain' }));
-  a.download = `fivet_${target.replace(/[^A-Za-z0-9_-]+/g,'_').replace(/^_+|_+$/g,'').slice(0,60) || 'report'}.txt`;
+  a.href = URL.createObjectURL(new Blob([reportAsText(r)], { type: 'text/plain' }));
+  a.download = `fivet_${r.target.replace(/[^A-Za-z0-9_-]+/g,'_').replace(/^_+|_+$/g,'').slice(0,60) || 'report'}.txt`;
   a.click();
+  logClientEvent('EXPORT_TXT');
+}
+
+// A clean copy for the case file. Opens a plain page and the browser's print box,
+// where "Save as PDF" gives a PDF.
+function printReport() {
+  if (!Object.keys(allResults).length && !Object.keys(allMeta).length) return;
+  const r = buildReport();
+  const win = window.open('', '_blank');
+  if (!win) { alert('Allow pop-ups to print the report.'); return; }
+  // Page numbers and the version line print in the page margin (Chrome and Edge). The same
+  // version line is also printed once at the end, for browsers that ignore margin boxes.
+  const cssText = (v) => '"' + String(v).replace(/[^A-Za-z0-9 ._#()|:,\/-]/g, '') + '"';
+  const css = '@page{margin:16mm 16mm 22mm}@page{@bottom-left{content:' + cssText(r.version) + ';font:8pt Arial,sans-serif;color:#333}'
+    + '@bottom-right{content:"Page " counter(page) " of " counter(pages);font:8pt Arial,sans-serif;color:#333}'
+    + (r.caseNo ? '@bottom-center{content:' + cssText('Matter ' + r.caseNo) + ';font:8pt Arial,sans-serif;color:#333}' : '') + '}'
+    + 'body{font-family:Arial,Helvetica,sans-serif;color:#000;background:#fff;margin:0;padding:16px;font-size:11pt}'
+    + 'h1{font-size:18pt;margin:0 0 6px}h2{font-size:12pt;margin:18px 0 4px;border-bottom:1px solid #999;padding-bottom:2px;page-break-after:avoid}'
+    + 'table{border-collapse:collapse;width:100%;font-size:10pt;margin:6px 0}th,td{border:1px solid #999;padding:4px 6px;text-align:left;vertical-align:top}'
+    + 'th{background:#eee}.meta td:first-child{width:26%;font-weight:bold;background:#f5f5f5}'
+    + '.note{border:2px solid #000;padding:6px 8px;margin:10px 0;font-weight:bold}'
+    + 'pre{white-space:pre-wrap;word-break:break-word;font-family:Consolas,monospace;font-size:9.5pt;margin:4px 0}'
+    + '.src{font-size:9.5pt;color:#333;margin:2px 0 4px}.legend{font-size:9pt;color:#333;margin:4px 0}'
+    + '.noprint{margin-bottom:12px;padding:6px 12px;font-size:11pt}a{color:#003399;word-break:break-all}'
+    + '@media print{.noprint{display:none}}';
+  win.document.write('<!DOCTYPE html><html><head><meta charset="utf-8"><title>FIVE T Report</title><style>' + css + '</style></head><body></body></html>');
+  win.document.close();
+  const d = win.document;
+  d.title = 'FIVE T Report - ' + r.target;
+  const el = (tag, text, cls) => { const e = d.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+  const body = d.body;
+  const btn = el('button', 'Print / Save as PDF', 'noprint');
+  btn.addEventListener('click', () => win.print());
+  body.appendChild(btn);
+  body.appendChild(el('h1', 'FIVE T OSINT REPORT'));
+  const meta = el('table', null, 'meta');
+  (r.caseNo ? [['Case / matter no.', r.caseNo]] : [])
+    .concat([['Target', r.target], ['Type', r.type], ['Run by', r.operator],
+   [r.startedLabel, r.started], ['Report generated', r.generated], ['Job ID', r.jobId]])
+    .concat(r.identifiers.map(l => { const i = l.indexOf(': '); return [l.slice(0, i), l.slice(i + 2)]; }))
+    .forEach(([k, v]) => { const tr = el('tr'); tr.appendChild(el('td', k)); tr.appendChild(el('td', v)); meta.appendChild(tr); });
+  body.appendChild(meta);
+  body.appendChild(el('div', 'NOTE: ' + LEADS_NOTE, 'note'));
+  body.appendChild(el('h2', 'Source status'));
+  const tbl = el('table');
+  const hr = el('tr'); ['Source', 'Status', 'Finished (local time, then UTC)'].forEach(h => hr.appendChild(el('th', h))); tbl.appendChild(hr);
+  r.sections.forEach(s => {
+    const tr = el('tr'); tr.appendChild(el('td', s.name)); tr.appendChild(el('td', s.status)); tr.appendChild(el('td', s.ranAt ? finishedLine(s.ranAt) : '-')); tbl.appendChild(tr);
+  });
+  body.appendChild(tbl);
+  STATUS_LEGEND.forEach(([k, v]) => body.appendChild(el('div', k + ': ' + v, 'legend')));
+  r.sections.forEach(s => {
+    body.appendChild(el('h2', s.name + ' - ' + s.status));
+    if (s.sources) body.appendChild(el('div', s.sources, 'src'));
+    const pre = el('pre');
+    linkifyInto(pre, s.content);
+    body.appendChild(pre);
+  });
+  body.appendChild(el('div', LEADS_NOTE, 'note'));
+  body.appendChild(el('div', r.version + (r.caseNo ? ' | Case / matter no. ' + r.caseNo : ''), 'legend'));
+  logClientEvent('PRINT_REPORT');
+  win.focus();
+  setTimeout(() => { try { win.print(); } catch (_) {} }, 400);
+}
+
+// Removes every SSN and driver's license number from text that is about to leave this tool.
+// Whole lines that label one are dropped, and the typed license number is blanked wherever it
+// appears (including inside search links, plain or URL-encoded).
+function scrubForAI(text) {
+  let t = String(text || '').split('\n').filter(l => !/\b(SSN|OLN)\b/i.test(l)).join('\n');
+  const secrets = new Set([runOln, (document.getElementById('olnInput')?.value || '').trim()]);
+  secrets.forEach(v => {
+    if (!v || v.length < 3) return;
+    [v, encodeURIComponent(v), v.replace(/ /g, '+')].forEach(form => {
+      t = t.split(form).join('[removed]');
+      t = t.replace(new RegExp(form.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), '[removed]');
+    });
+  });
+  return t.replace(/\b\d{3}-\d{2}-\d{4}\b/g, '[removed]').replace(/\*{3}-\*{2}-\d{4}/g, '[removed]');
 }
 
 function analyzeWithAI() {
   const target = document.getElementById('searchInput').value.trim();
   if (!Object.keys(allResults).length) return;
+  logClientEvent('AI_ANALYSIS');   // case information leaves this tool for claude.ai: keep a record
 
   // Search-link lists add length but no facts, so drop bare URL lines and their
   // label lines before building the prompt.
@@ -800,10 +1113,10 @@ function analyzeWithAI() {
   };
   let resultsSummary = '';
   Object.entries(allResults).forEach(([mod, content]) => {
-    resultsSummary += `\n\n=== ${mod.toUpperCase()} ===\n${compact(content)}`;
+    resultsSummary += `\n\n=== ${mod.toUpperCase()} ===\n${scrubForAI(compact(content))}`;
   });
 
-  const identifiers = personFieldLines().join(' | ');
+  const identifiers = personFieldLines(true).join(' | ');
 
   const prompt = `You are an OSINT analyst for the investigations team at Parnall Law Firm, a plaintiff's personal injury firm in Albuquerque, New Mexico. The user is ${currentUser && currentUser.name ? currentUser.name : 'an investigator on the team'}. Your output goes into a case file and may be relied on by attorneys. Accuracy matters more than completeness. A short, honest answer is better than a full, speculative one.
 
@@ -967,10 +1280,11 @@ async function showAuditLog() {
   const win = window.open('', '_blank');
   if (!win) { alert('Allow pop-ups to view the audit log.'); return; }
   win.document.write('<html><head><title>FIVE T Audit Log</title>');
-  win.document.write('<style>body{background:#060a0f;color:#c8d8e8;font-family:monospace;padding:20px;}h1{color:#00a896;letter-spacing:3px;}table{width:100%;border-collapse:collapse;}th{background:#0b1118;color:#00a896;padding:8px;text-align:left;font-size:11px;position:sticky;top:0;}td{padding:6px 8px;font-size:11px;border-bottom:1px solid #1a2a3a;}.login{color:#39ff14}.logout{color:#4a6070}.search{color:#ffb300}.failed{color:#ff3b3b}.filterbar{margin-bottom:12px;display:flex;gap:8px;}.filterbar input,.filterbar select{background:#0b1118;border:1px solid #1a2a3a;color:#c8d8e8;padding:6px 10px;font-family:monospace;font-size:11px;}</style></head><body>');
+  win.document.write('<style>body{background:#060a0f;color:#c8d8e8;font-family:monospace;padding:20px;}h1{color:#00a896;letter-spacing:3px;}table{width:100%;border-collapse:collapse;}th{background:#0b1118;color:#00a896;padding:8px;text-align:left;font-size:11px;position:sticky;top:0;}td{padding:6px 8px;font-size:11px;border-bottom:1px solid #1a2a3a;}.login{color:#39ff14}.logout{color:#4a6070}.search{color:#ffb300}.failed{color:#ff3b3b}.filterbar{margin-bottom:12px;display:flex;gap:8px;}.report{color:#4fc3f7}.filterbar input,.filterbar select{background:#0b1118;border:1px solid #1a2a3a;color:#c8d8e8;padding:6px 10px;font-family:monospace;font-size:11px;}</style></head><body>');
   win.document.write('<h1>◎ FIVE T // AUDIT LOG</h1>');
   win.document.write('<p style="color:#4a6070;font-size:11px;margin-bottom:16px" id="loadingMsg">Loading from server...</p>');
-  win.document.write('<div class="filterbar"><input id="userFilter" placeholder="Filter by user..." onkeyup="filterAuditTable()"/><select id="actionFilter" onchange="filterAuditTable()"><option value="">All Actions</option><option value="LOGIN_SUCCESS">Logins</option><option value="LOGOUT">Logouts</option><option value="SEARCH">Searches</option><option value="LOGIN_FAILED">Failed Logins</option></select></div>');
+  win.document.write('<div id="auditWarn"></div>');
+  win.document.write('<div class="filterbar"><input id="userFilter" placeholder="Filter by user..." onkeyup="filterAuditTable()"/><select id="actionFilter" onchange="filterAuditTable()"><option value="">All Actions</option><option value="LOGIN_SUCCESS">Logins</option><option value="LOGOUT">Logouts</option><option value="SEARCH">Searches</option><option value="LOGIN_FAILED">Failed Logins</option><option value="EXPORT_TXT">Exports (.txt)</option><option value="PRINT_REPORT">Prints / PDF</option><option value="AI_ANALYSIS">AI analysis</option></select></div>');
   win.document.write('<table id="auditTable"><thead><tr><th>TIMESTAMP (UTC)</th><th>USER</th><th>ACTION</th><th>DETAIL</th><th>TARGET</th><th>IP</th></tr></thead><tbody id="auditBody"></tbody></table>');
   win.document.write('</body></html>');
   win.document.close();
@@ -987,7 +1301,15 @@ async function showAuditLog() {
       loadingMsg.textContent = `Error: ${data.error || 'Could not load audit log'}`;
       return;
     }
-    loadingMsg.textContent = `Total entries: ${data.count} | Server time: ${new Date().toISOString()} | Showing most recent first`;
+    loadingMsg.textContent = `Total entries: ${data.count} | Stored in: ${data.backend || 'unknown'} | Server time: ${new Date().toISOString()} | Showing most recent first`;
+    // Say plainly when records are at risk, instead of showing a list that looks complete.
+    const warnBox = win.document.getElementById('auditWarn');
+    (data.warnings || []).forEach(w => {
+      const div = win.document.createElement('div');
+      div.textContent = '⚠ ' + w;
+      div.style.cssText = 'background:#3a0d0d;border:1px solid #ff3b3b;color:#ffb3b3;padding:10px 12px;margin-bottom:12px;font-size:12px;line-height:1.6;';
+      warnBox.appendChild(div);
+    });
     const tbody = win.document.getElementById('auditBody');
     win.fullAuditData = data.entries;
     win.filterAuditTable = function() {
@@ -1000,7 +1322,7 @@ async function showAuditLog() {
       renderRows(filtered);
     };
     function renderRows(entries) {
-      const cls = (action) => action.includes('SUCCESS') ? 'login' : action === 'LOGOUT' ? 'logout' : action === 'SEARCH' ? 'search' : 'failed';
+      const cls = (action) => action.includes('SUCCESS') ? 'login' : action === 'LOGOUT' ? 'logout' : action === 'SEARCH' ? 'search' : ['EXPORT_TXT','PRINT_REPORT','AI_ANALYSIS'].includes(action) ? 'report' : 'failed';
       const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c =>
         ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
       tbody.innerHTML = entries.map(e =>

@@ -90,6 +90,16 @@ def emit(job_id, event_type, data):
     # A module already finalised at the deadline must not report a second time.
     if event_type in ("module_done", "module_error") and data.get("module") in job.get("closed", ()):
         return
+    if event_type in ("module_done", "module_error") and data.get("module"):
+        sources, status = module_source_summary(job_id, data["module"])
+        if event_type == "module_error":
+            status = "unavailable"
+        elif data.get("partial"):
+            status = "partial"
+        data["status"] = status
+        data["sources"] = sources
+        data["live_ok"] = sum(1 for x in sources if x["state"] in ("live", "partial"))
+        data["ran_at"] = datetime.utcnow().isoformat(timespec="seconds") + "Z"
     with job["cond"]:
         job["events"].append({"type": event_type, "data": data})
         job["cond"].notify_all()
@@ -98,23 +108,142 @@ def emit(job_id, event_type, data):
 _CHILD_ENV = dict(os.environ, PYTHONUNBUFFERED="1")  # Python tools print as they go
 
 
+def _app_commit():
+    """Short git commit of the running code. Render sets RENDER_GIT_COMMIT; on a
+    developer machine fall back to asking git. 'unknown' when neither works."""
+    c = (os.environ.get("RENDER_GIT_COMMIT") or "").strip()
+    if not c:
+        try:
+            r = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=3,
+                               cwd=os.path.dirname(os.path.abspath(__file__)))
+            c = r.stdout.strip() if r.returncode == 0 else ""
+        except Exception:
+            c = ""
+    return c[:7] if re.fullmatch(r"[0-9a-f]{7,40}", c) else "unknown"
+
+
+def _sherlock_version():
+    try:
+        from importlib import metadata
+        return metadata.version("sherlock-project")
+    except Exception:
+        return "not installed"
+
+
+def mask_ssn(value):
+    """Show an SSN as ***-**-1234 (last four only). Works whatever the browser sent: a full number,
+    an already-masked one, or an old-style '123-**-****' (whose first three digits are dropped)."""
+    digits = re.sub(r"\D", "", str(value or ""))
+    if len(digits) in (4, 9):
+        return "***-**-" + digits[-4:]
+    return "***-**-****"
+
+
+def clean_case_no(value):
+    """Case / matter number: letters, digits, space and . _ # / - only, 40 characters at most."""
+    return re.sub(r"[^A-Za-z0-9 ._#/-]", "", str(value or "")).strip()[:40]
+
+
+APP_COMMIT = _app_commit()
+SHERLOCK_VERSION = _sherlock_version()
+
+
+# ── Per-module source ledger ──────────────────────────────────────────────────
+# Every live lookup (web request or command-line tool) records whether it answered,
+# failed or ran out of time, against the module that made it. This is what lets each
+# card say honestly "live data", "links only", "partial" or "unavailable".
+_ctx = threading.local()
+_ledger = {}            # (job_id, module_id) -> {source: {"ok","fail","partial","why"}}
+_ledger_lock = threading.Lock()
+
+
+def ledger_context(job_id, mod_id):
+    _ctx.key = (job_id, mod_id)
+
+
+def ctx_wrap(fn):
+    """Make a function that runs on another thread count against the same module."""
+    key = getattr(_ctx, "key", None)
+
+    def run(*a, **k):
+        _ctx.key = key
+        return fn(*a, **k)
+    return run
+
+
+def record_source(name, result, why=""):
+    """result: 'ok' | 'fail' | 'partial'. Does nothing outside a module's thread."""
+    key = getattr(_ctx, "key", None)
+    if not key or not name:
+        return
+    with _ledger_lock:
+        s = _ledger.setdefault(key, {}).setdefault(name, {"ok": 0, "fail": 0, "partial": 0, "why": ""})
+        s[result] += 1
+        if why and result != "ok":
+            s["why"] = str(why)[:160]
+
+
+def _cmd_source_name(cmd):
+    try:
+        if len(cmd) > 2 and cmd[1] == "-m":
+            return cmd[2]
+        return os.path.basename(str(cmd[0])).replace(".exe", "")
+    except Exception:
+        return "command"
+
+
+def module_source_summary(job_id, mod_id):
+    """Returns (sources_list, module_status) from the ledger. module_status is one of
+    live | partial | unavailable | links (no live lookup was made)."""
+    with _ledger_lock:
+        raw = {k: dict(v) for k, v in _ledger.get((job_id, mod_id), {}).items()}
+    sources = []
+    for name, c in raw.items():
+        if c["ok"] and not c["fail"] and not c["partial"]:
+            state = "live"
+        elif not c["ok"] and not c["partial"]:
+            state = "unavailable"
+        else:
+            state = "partial"
+        sources.append({"name": name, "state": state, "ok": c["ok"], "failed": c["fail"],
+                        "partial": c["partial"], "why": c["why"] if state != "live" else ""})
+    sources.sort(key=lambda x: x["name"])
+    if not sources:
+        return sources, "links"
+    states = {x["state"] for x in sources}
+    if states == {"live"}:
+        return sources, "live"
+    if states == {"unavailable"}:
+        return sources, "unavailable"
+    return sources, "partial"
+
+
 def run_cmd(cmd, timeout=60):
     # cmd MUST be a list of arguments (no shell). This avoids shell-injection
     # and quoting bugs (e.g. names with apostrophes).
+    src = _cmd_source_name(cmd)
     try:
         r = subprocess.run(cmd, shell=False, capture_output=True, text=True, timeout=timeout,
                            env=_CHILD_ENV)
+        if r.returncode == 0:
+            record_source(src, "ok")
+        else:
+            err = (r.stderr or r.stdout or "").strip().splitlines()
+            record_source(src, "fail", (err[-1] if err else f"exit code {r.returncode}"))
         return r.stdout.strip(), r.stderr.strip(), r.returncode
     except FileNotFoundError:
         prog = cmd[0] if isinstance(cmd, (list, tuple)) and cmd else str(cmd)
+        record_source(src, "fail", "not installed on this server")
         return "", f"Command not found: {prog}", 1
     except subprocess.TimeoutExpired as e:
         # Keep whatever the tool printed before the cutoff; callers report it as partial.
         part = e.stdout
         if isinstance(part, bytes):
             part = part.decode("utf-8", "replace")
+        record_source(src, "partial" if (part or "").strip() else "fail", f"timed out after {timeout}s")
         return (part or "").strip(), "Timed out", 1
     except Exception as e:
+        record_source(src, "fail", str(e))
         return "", str(e), 1
 
 def tool_available(name):
@@ -143,17 +272,25 @@ def http_get(url, headers=None, timeout=10, ok_statuses=()):
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, headers=hdrs, method="GET")
+    host = urllib.parse.urlsplit(url).hostname or url[:40]
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read().decode("utf-8", "replace")
+            body = r.read().decode("utf-8", "replace")
+        record_source(host, "ok")
+        return body
     except urllib.error.HTTPError as e:
         try:
             body = e.read().decode("utf-8", "replace")
         except Exception:
             body = ""
         if e.code in ok_statuses:
+            record_source(host, "ok")
             return body
+        record_source(host, "fail", f"HTTP {e.code}")
         raise HTTPFetchError(e.code, body[:300])
+    except Exception as e:
+        record_source(host, "fail", short_err(e))
+        raise
 
 
 def http_get_json(url, headers=None, timeout=10, ok_statuses=()):
@@ -203,15 +340,22 @@ def http_post(url, data=None, headers=None, timeout=12):
     else:
         body = data
     req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
+    host = urllib.parse.urlsplit(url).hostname or url[:40]
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read().decode("utf-8", "replace")
+            text = r.read().decode("utf-8", "replace")
+        record_source(host, "ok")
+        return text
     except urllib.error.HTTPError as e:
         try:
             err_body = e.read().decode("utf-8", "replace")
         except Exception:
             err_body = ""
+        record_source(host, "fail", f"HTTP {e.code}")
         raise HTTPFetchError(e.code, err_body[:300])
+    except Exception as e:
+        record_source(host, "fail", short_err(e))
+        raise
 
 
 # ── Input safety + text helpers ───────────────────────────────────────────────
@@ -295,8 +439,14 @@ def fetch_public_bytes(url, max_bytes=10 * 1024 * 1024, timeout=15):
     # A normal browser identity: do not announce "fivet-osint" to a site that may
     # belong to the person being investigated.
     req = urllib.request.Request(url, headers={"User-Agent": _BROWSER_UA})
-    with opener.open(req, timeout=timeout) as r:
-        return r.read(max_bytes)
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            data = r.read(max_bytes)
+        record_source(p.hostname, "ok")
+        return data
+    except Exception as e:
+        record_source(p.hostname, "fail", short_err(e))
+        raise
 
 
 # ── DNS / WHOIS without system binaries ───────────────────────────────────────
@@ -564,13 +714,29 @@ def _sherlock_label(title, v, run, budget, extra=None):
     else:
         out.append(f"{head} INCOMPLETE. Sherlock stopped after {v['checked']} of {v['total']} sites "
                    f"({run['reason']}); {left} sites were NOT checked. NOT a negative result. {hits}{unreached}")
-    out.extend(v["found"])
+    out.extend(_label_registered_only(v["found"]))
     if extra:
         out.append(extra)
     return out
 
 
-def _sherlock_lines(target, cmd, budget):
+# These sites only say whether a name is taken. There is no profile page to open, so the
+# address Sherlock prints would send the investigator to the site's front page or an API.
+_REGISTERED_ONLY = {"discord", "minecraft"}
+
+
+def _label_registered_only(found_lines):
+    out = []
+    for line in found_lines:
+        name = line[4:].partition(": ")[0].strip() if line.startswith("[+] ") else ""
+        if name.lower() in _REGISTERED_ONLY:
+            out.append(f"[+] {name}: name is registered, no public profile page to open")
+        else:
+            out.append(line)
+    return out
+
+
+def _sherlock_lines(target, cmd, budget, checked_out=None):
     """Priority sites first (pass 1), then every other site in random order (pass 2),
     all in one Sherlock run limited to `budget` seconds. Each pass is labelled with
     exactly what was and was not checked."""
@@ -602,6 +768,10 @@ def _sherlock_lines(target, cmd, budget):
             out.append("[SHERLOCK] FAILED: no usable site list. NOT a negative result.")
             out.append("")
             return out
+        if checked_out is not None:
+            # Sites that really got an answer (found or not found). Sites that errored or were
+            # never reached are left out so the caller can offer a manual link for them.
+            checked_out.update(n for n, st in run["seen"].items() if st[0] in ("found", "notfound"))
         source, n_sites, missing, names1, names2 = used
         if source == "live":
             out.append(f"[SHERLOCK SITE LIST] live list from GitHub, {n_sites} sites. Adult sites are left out.")
@@ -640,12 +810,13 @@ def _maigret_lines(target, budget):
         out.append(f"[MAIGRET] {len(mfound)} possible account(s)")
         out.extend(mfound[:60])
     else:
-        out.append("[MAIGRET] ran, no accounts reported." if mrc == 0 else "[MAIGRET] FAILED. NOT a negative result.")
+        out.append("[MAIGRET] ran, no accounts reported. This covers only Maigret's top 50 sites and is not proof "
+                   "of absence." if mrc == 0 else "[MAIGRET] FAILED. NOT a negative result.")
     out.append("")
     return out
 
 
-def run_username_scanners(target, job_id=None):
+def run_username_scanners(target, job_id=None, checked_out=None):
     """Run Sherlock and Maigret at the same time (they used to run one after the
     other, up to 4 minutes, past the job deadline). Each gets a time budget that
     ends before the deadline so its partial findings can still be reported."""
@@ -671,10 +842,10 @@ def run_username_scanners(target, job_id=None):
             results[key] = [f"[{key.upper()}] FAILED ({short_err(e)}). NOT a negative result.", ""]
 
     if cmd:
-        threads.append(threading.Thread(target=go, args=("sherlock", _sherlock_lines, target, cmd,
-                                                         tool_budget(job_id, 120))))
+        threads.append(threading.Thread(target=ctx_wrap(go), args=("sherlock", _sherlock_lines, target, cmd,
+                                                         tool_budget(job_id, 120), checked_out)))
     if have_maigret:
-        threads.append(threading.Thread(target=go, args=("maigret", _maigret_lines, target,
+        threads.append(threading.Thread(target=ctx_wrap(go), args=("maigret", _maigret_lines, target,
                                                          tool_budget(job_id, 120))))
     for t in threads:
         t.start()
@@ -718,7 +889,8 @@ def run_holehe(email, job_id=None):
         return used, ("ran" + (f"; {limited} site(s) rate limited" if limited else ""))
     if rc != 0:
         return [], "FAILED (" + ((strip_ansi(se) or strip_ansi(so)).strip().splitlines() or [f"exit code {rc}"])[-1][:160] + ")"
-    return [], "ran, no registered accounts found" + (f" ({limited} site(s) rate limited)" if limited else "")
+    return [], ("ran, no registered accounts found. This covers only the sites Holehe checks and is not "
+                "proof of absence" + (f" ({limited} site(s) were rate limited, so NOT checked)" if limited else ""))
 
 
 # ── Name Parser Helper ────────────────────────────────────────────────────────
@@ -1405,7 +1577,7 @@ def module_people_search(target, job_id, dob="", ssn="", oln="", extra=None):
     if dob:
         lines.append(f"DOB:      {dob}")
     if ssn:
-        masked = ssn[:3] + "-**-****" if len(ssn) >= 9 else "***-**-****"
+        masked = mask_ssn(ssn)
         lines.append(f"SSN:      {masked}")
     if oln:
         lines.append(f"OLN:      {oln}")
@@ -1537,7 +1709,7 @@ def module_public_records(target, job_id, dob="", ssn="", oln="", extra=None):
     if dob:
         lines.append(f"DOB:    {dob}")
     if ssn:
-        masked = ssn[:3] + "-**-****" if len(ssn) >= 9 else "***-**-****"
+        masked = mask_ssn(ssn)
         lines.append(f"SSN:    {masked}")
     if oln:
         lines.append(f"OLN:    {oln}")
@@ -1741,7 +1913,7 @@ def module_skip_trace(target, job_id, dob="", ssn="", oln="", extra=None):
     if dob:
         lines.append(f"DOB:      {dob}")
     if ssn:
-        masked = ssn[:3] + "-**-****" if len(ssn) >= 9 else "***-**-****"
+        masked = mask_ssn(ssn)
         lines.append(f"SSN:      {masked}")
     if oln:
         lines.append(f"OLN:      {oln}")
@@ -2680,7 +2852,8 @@ def module_photo_forensics(target, job_id, dob="", ssn="", oln="", extra=None):
                     except OSError:
                         pass
                 out = "\n".join(out.splitlines()[:40])
-                lines.append(out if out else "No metadata found. The image may have had its metadata stripped.")
+                lines.append(out if out else "No metadata found in this file. The image may have had its metadata stripped. "
+                                         "This covers only this file and is not proof the original had none.")
         except ValueError as e:
             lines.append(f"Image not fetched: {e}.")
         except Exception as e:
@@ -2793,7 +2966,8 @@ def module_username_search(target, job_id, dob="", ssn="", oln="", extra=None):
     lines.append("AUTOMATED SCANNER")
     lines.append("=" * 50)
     lines.append("")
-    lines.extend(run_username_scanners(target, job_id))
+    sherlock_checked = set()
+    lines.extend(run_username_scanners(target, job_id, sherlock_checked))
 
     lines.append("=" * 50)
     lines.append("MANUAL USERNAME SEARCH - FREE")
@@ -2817,38 +2991,49 @@ def module_username_search(target, job_id, dob="", ssn="", oln="", extra=None):
     lines.append("PLATFORM DIRECT CHECKS")
     lines.append("=" * 50)
     lines.append("")
+    # (label, address, the name Sherlock uses for the same site)
     platforms = [
-        ("Twitter/X",      f"https://twitter.com/{target}"),
-        ("Instagram",      f"https://www.instagram.com/{target}/"),
-        ("TikTok",         f"https://www.tiktok.com/@{target}"),
-        ("YouTube",        f"https://www.youtube.com/@{target}"),
-        ("Reddit",         f"https://www.reddit.com/user/{target}"),
-        ("GitHub",         f"https://github.com/{target}"),
-        ("LinkedIn",       f"https://www.linkedin.com/in/{target}"),
-        ("Pinterest",      f"https://www.pinterest.com/{target}/"),
-        ("Twitch",         f"https://www.twitch.tv/{target}"),
-        ("Snapchat",       f"https://www.snapchat.com/add/{target}"),
-        ("Venmo",          f"https://venmo.com/{target}"),
-        ("Cash App",       f"https://cash.app/${target}"),
-        ("Telegram",       f"https://t.me/{target}"),
-        ("Patreon",        f"https://www.patreon.com/{target}"),
-        ("Linktree",       f"https://linktr.ee/{target}"),
-        ("Chess.com ★",    f"https://www.chess.com/member/{target}"),
-        ("SoundCloud",     f"https://soundcloud.com/{target}"),
-        ("Spotify",        f"https://open.spotify.com/user/{target}"),
-        ("Steam",          f"https://steamcommunity.com/id/{target}"),
-        ("Xbox Gamertag",  f"https://xboxgamertag.com/search/{target}"),
-        ("PSN Profiles",   f"https://psnprofiles.com/{target}"),
-        ("Flickr",         f"https://www.flickr.com/people/{target}"),
-        ("Medium",         f"https://medium.com/@{target}"),
-        ("Substack",       f"https://{target}.substack.com"),
-        ("About.me",       f"https://about.me/{target}"),
-        ("Gravatar",       f"https://gravatar.com/{target}"),
+        ("Twitter/X",      f"https://twitter.com/{target}", "Twitter"),
+        ("Instagram",      f"https://www.instagram.com/{target}/", "Instagram"),
+        ("TikTok",         f"https://www.tiktok.com/@{target}", "TikTok"),
+        ("YouTube",        f"https://www.youtube.com/@{target}", "YouTube"),
+        ("Reddit",         f"https://www.reddit.com/user/{target}", "Reddit"),
+        ("GitHub",         f"https://github.com/{target}", "GitHub"),
+        ("LinkedIn",       f"https://www.linkedin.com/in/{target}", "LinkedIn"),
+        ("Pinterest",      f"https://www.pinterest.com/{target}/", "Pinterest"),
+        ("Twitch",         f"https://www.twitch.tv/{target}", "Twitch"),
+        ("Snapchat",       f"https://www.snapchat.com/add/{target}", "Snapchat"),
+        ("Venmo",          f"https://venmo.com/{target}", "Venmo"),
+        ("Cash App",       f"https://cash.app/${target}", "CashApp"),
+        ("Telegram",       f"https://t.me/{target}", "Telegram"),
+        ("Patreon",        f"https://www.patreon.com/{target}", "Patreon"),
+        ("Linktree",       f"https://linktr.ee/{target}", "Linktree"),
+        ("Chess.com ★",    f"https://www.chess.com/member/{target}", "Chess"),
+        ("SoundCloud",     f"https://soundcloud.com/{target}", "SoundCloud"),
+        ("Spotify",        f"https://open.spotify.com/user/{target}", "Spotify"),
+        ("Steam",          f"https://steamcommunity.com/id/{target}", "Steam Community (User)"),
+        ("Xbox Gamertag",  f"https://xboxgamertag.com/search/{target}", "Xbox Gamertag"),
+        ("PSN Profiles",   f"https://psnprofiles.com/{target}", "PSNProfiles.com"),
+        ("Flickr",         f"https://www.flickr.com/people/{target}", "Flickr"),
+        ("Medium",         f"https://medium.com/@{target}", "Medium"),
+        ("Substack",       f"https://{target}.substack.com", "Substack"),
+        ("About.me",       f"https://about.me/{target}", "About.me"),
+        ("Gravatar",       f"https://gravatar.com/{target}", "Gravatar"),
     ]
-    for name, url in platforms:
-        lines.append(f"[{name}]")
-        lines.append(f"  {url}")
+    # Only sites the scanner did not check, or could not reach. The ones it did check are
+    # already reported above, so repeating them here only adds clutter.
+    checked_lc = {n.lower() for n in sherlock_checked}
+    remaining = [(n, u) for n, u, sn in platforms if sn.lower() not in checked_lc]
+    if not remaining:
+        lines.append("Every site in this list was checked by the scanner above.")
         lines.append("")
+    else:
+        lines.append("Only sites the scanner did not check or could not reach are listed here.")
+        lines.append("")
+        for name, url in remaining:
+            lines.append(f"[{name}]")
+            lines.append(f"  {url}")
+            lines.append("")
 
     lines.append("=" * 50)
     lines.append("NOT CHECKED BY THE SCANNER - OPEN BY HAND")
@@ -2933,6 +3118,7 @@ def phone_pattern_analysis(number):
             # results. That is a blocked query, not "nothing found".
             if re.search(r"anomaly|captcha|unusual traffic|are you a human", html, re.I) \
                     and "result__snippet" not in html:
+                record_source("html.duckduckgo.com", "fail", "blocked by a challenge page")
                 return "blocked", ""
             matches = re.findall(r'class=.result__snippet.[^>]*>([^<]+)<', html)
             snippet = " ".join(matches[:15])
@@ -2945,7 +3131,7 @@ def phone_pattern_analysis(number):
     # up to about 72 seconds). Three formats cover the common ways pages print a number.
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=3) as pool:
-        outcomes = list(pool.map(one_query, formats[:3]))
+        outcomes = list(pool.map(ctx_wrap(one_query), formats[:3]))
     for kind, snippet in outcomes:
         if kind == "text":
             all_text.append(snippet)
@@ -3095,7 +3281,8 @@ def module_phone(target, job_id, dob="", ssn="", oln="", extra=None):
                 lines.append("This is NOT a negative result. Search the number by hand (see Google dorks below).")
                 lines.append("")
             else:
-                lines.append("Pattern analysis: insufficient public data for this number.")
+                lines.append("Pattern analysis: insufficient public data for this number. This covers only the search "
+                             "snippets returned and is not proof the number has no public listings.")
                 lines.append("")
         except Exception as e:
             log_err("phone pattern analysis", e)
@@ -3153,7 +3340,7 @@ def module_phone(target, job_id, dob="", ssn="", oln="", extra=None):
         carrier.append(_numverify)
     if carrier:
         outs = [[] for _ in carrier]
-        workers = [threading.Thread(target=fn, args=(buf,)) for fn, buf in zip(carrier, outs)]
+        workers = [threading.Thread(target=ctx_wrap(fn), args=(buf,)) for fn, buf in zip(carrier, outs)]
         for w in workers:
             w.start()
         for w in workers:
@@ -3378,9 +3565,10 @@ def module_breach_leak(target, job_id, dob="", ssn="", oln="", extra=None):
                 lines.append("accounts on these specific platforms - useful for identity confirmation")
                 lines.append("and finding additional accounts tied to the same subject.")
             elif data.get("Error") == "Not found":
-                lines.append("✓ No breaches found for this email in XposedOrNot's database.")
+                lines.append("No breaches found for this email in XposedOrNot's database. This covers only that one "
+                             "source and is not proof the email was never in a breach.")
             else:
-                lines.append("No conclusive result returned.")
+                lines.append("No conclusive result returned by XposedOrNot. This is NOT a negative result.")
             lines.append("")
         except Exception as e:
             log_err("XposedOrNot breach check", e)
@@ -3750,7 +3938,8 @@ def module_dns(target, job_id, dob="", ssn="", oln="", extra=None):
         elif errs:
             result = "DNS lookup FAILED (" + "; ".join(errs[:3]) + "). This is NOT a negative result."
         else:
-            result = "No DNS records found."
+            result = ("No DNS records were returned for this name. This covers only this lookup and is not "
+                      "proof the name has none.")
     emit(job_id, "module_done", {"module": "dns", "result": result})
     return result
 
@@ -3790,7 +3979,9 @@ def module_nmap(target, job_id, dob="", ssn="", oln="", extra=None):
                 result = (f"Host: {t} ({ip})\n"
                           "TCP connect check of 13 common ports from the FIVE T server (not a full Nmap scan).\n"
                           "Use only on systems you are authorized to test.\n\n"
-                          + ("\n".join(open_ports) if open_ports else "No common ports open."))
+                          + ("\n".join(open_ports) if open_ports else
+                             "No common ports answered. This covers only these 13 ports, checked once from the "
+                             "FIVE T server (a firewall can hide open ports), and is not proof that nothing is open."))
         except Exception as e:
             result = f"Port check FAILED ({short_err(e)}). This is NOT a negative result."
     emit(job_id, "module_done", {"module": "nmap", "result": result})
@@ -3846,7 +4037,8 @@ def module_shodan(target, job_id, dob="", ssn="", oln="", extra=None):
             url = f"https://api.shodan.io/shodan/host/{ip}?key=" + urllib.parse.quote(api_key, safe="")
             data = http_get_json(url, timeout=12, ok_statuses=(404,))
             if "error" in data:
-                result = f"Shodan: {data['error']}"
+                result = (f"Shodan: {data['error']}\nThis covers only Shodan's database and is not proof "
+                          "of absence.")
             else:
                 ports = data.get("ports", [])
                 lines = [
@@ -3857,6 +4049,9 @@ def module_shodan(target, job_id, dob="", ssn="", oln="", extra=None):
                     f"City:    {data.get('city', 'N/A')}",
                     f"Ports:   {', '.join(map(str, ports)) or 'None'}",
                     f"Vulns:   {', '.join(data.get('vulns', {}).keys()) or 'None'}",
+                    "",
+                    "'None' means Shodan lists none. This covers only Shodan and is not proof that no ports "
+                    "are open or that there are no vulnerabilities.",
                 ]
                 result = "\n".join(lines)
         except Exception as e:
@@ -3899,7 +4094,9 @@ def module_virustotal(target, job_id, dob="", ssn="", oln="", extra=None):
                 f"Suspicious:  {stats.get('suspicious', 0)}\n"
                 f"Harmless:    {stats.get('harmless', 0)}\n"
                 f"Reputation:  {attrs.get('reputation', 'N/A')}\n"
-                f"Categories:  {', '.join(set(cats.values())) if cats else 'N/A'}"
+                f"Categories:  {', '.join(set(cats.values())) if cats else 'N/A'}\n\n"
+                "A count of 0 means no scanning engine flagged it in VirusTotal's last analysis. This covers "
+                "only VirusTotal and is not proof it is safe."
             )
         except Exception as e:
             log_err("VirusTotal lookup", e)
@@ -4102,11 +4299,15 @@ def purge_old_jobs():
             for jid in oldest[: len(jobs) - MAX_JOBS]:
                 if jobs[jid]["status"] != "running":
                     del jobs[jid]
+        with _ledger_lock:
+            for key in [k for k in _ledger if k[0] not in jobs]:
+                _ledger.pop(key, None)
 
 
 def _module_worker(fn, mod_id, job_id, args, extra):
     """Run one module. A crash is reported to the investigator instead of leaving
     the card spinning forever or, worse, looking like an empty result."""
+    ledger_context(job_id, mod_id)
     try:
         fn(*args, extra=extra)
     except Exception as e:
@@ -4170,6 +4371,9 @@ def run_investigation(job_id, target, target_type, selected_modules, dob="", ssn
                 jobs[job_id]["closed"].add(mod_id)
         for key in [k for k in _partials if k[0] == job_id]:
             _partials.pop(key, None)
+        with _ledger_lock:
+            for key in [k for k in _ledger if k[0] == job_id]:
+                _ledger.pop(key, None)
 
         emit(job_id, "done", {"message": f"Complete: {target}"})
         jobs[job_id]["status"] = "complete"
@@ -4331,18 +4535,25 @@ def _supabase_request(method, path, body=None, params=None):
         return json.loads(raw) if raw else []
 
 
-def load_audit_log():
-    if SUPABASE_ENABLED:
-        try:
-            entries = _supabase_request(
-                "GET", "audit_log",
-                params={"order": "timestamp.desc", "limit": AUDIT_LOG_MAX_ENTRIES}
-            )
-            # Normalize field name: Supabase uses 'timestamp', frontend expects it too
-            return list(reversed(entries))  # oldest first, matches old file-based ordering
-        except Exception as e:
-            print(f"[AUDIT] Supabase read failed, falling back to file: {e}")
-    # Fallback: local file
+# What the admin view must be told: where the records really are, and whether any were
+# written somewhere that is erased on redeploy. Counters reset when the server restarts.
+_audit_health = {"write_fallbacks": 0, "last_write_error": "", "last_write_error_at": "",
+                 "last_read_error": ""}
+_audit_health_lock = threading.Lock()
+
+
+def _audit_err_text(e):
+    # Status code or a short kind of failure only. Never the URL or any key.
+    if isinstance(e, urllib.error.HTTPError):
+        return f"HTTP {e.code}"
+    if isinstance(e, (socket.timeout, TimeoutError)):
+        return "timed out"
+    if isinstance(e, urllib.error.URLError):
+        return "could not connect"
+    return type(e).__name__
+
+
+def _read_audit_file():
     try:
         if os.path.exists(AUDIT_LOG_FILE):
             with open(AUDIT_LOG_FILE, "r") as f:
@@ -4350,6 +4561,30 @@ def load_audit_log():
     except Exception:
         pass
     return []
+
+
+def load_audit_log_ex():
+    """Returns (entries_oldest_first, source, read_error). source is 'supabase' or 'file'."""
+    if SUPABASE_ENABLED:
+        try:
+            entries = _supabase_request(
+                "GET", "audit_log",
+                params={"order": "timestamp.desc", "limit": AUDIT_LOG_MAX_ENTRIES}
+            )
+            with _audit_health_lock:
+                _audit_health["last_read_error"] = ""
+            return list(reversed(entries)), "supabase", ""   # oldest first, as the file was
+        except Exception as e:
+            why = _audit_err_text(e)
+            with _audit_health_lock:
+                _audit_health["last_read_error"] = why
+            print(f"[AUDIT] Supabase read failed, falling back to file: {why}")
+            return _read_audit_file(), "file", why
+    return _read_audit_file(), "file", ""
+
+
+def load_audit_log():
+    return load_audit_log_ex()[0]
 
 
 def save_audit_log(log_list):
@@ -4367,12 +4602,38 @@ def _write_audit_entry(entry):
             _supabase_request("POST", "audit_log", body=entry)
             return
         except Exception as e:
-            print(f"[AUDIT] Supabase write failed, falling back to file: {e}")
-    # Fallback: local file
+            why = _audit_err_text(e)
+            with _audit_health_lock:
+                _audit_health["write_fallbacks"] += 1
+                _audit_health["last_write_error"] = why
+                _audit_health["last_write_error_at"] = datetime.utcnow().isoformat(timespec="seconds") + "Z"
+            print(f"[AUDIT] Supabase write failed, falling back to file: {why}")
+    # Fallback: local file (erased on every redeploy or restart on Render)
     with _audit_lock:
-        log_list = load_audit_log()
+        log_list = _read_audit_file()
         log_list.append(entry)
         save_audit_log(log_list)
+
+
+def audit_warnings(source, read_error):
+    """Plain-language problems for the admin view. Empty list means records are safe."""
+    out = []
+    if not SUPABASE_ENABLED:
+        out.append("Supabase is NOT configured. Audit records are kept in a file on the server that is ERASED "
+                   "on every redeploy or restart. Set SUPABASE_URL and SUPABASE_SERVICE_KEY on Render.")
+        return out
+    with _audit_health_lock:
+        h = dict(_audit_health)
+    if source == "file":
+        out.append(f"Could not read the audit table in Supabase ({read_error or 'unknown error'}). "
+                   "The list below comes from the temporary local file and is INCOMPLETE. "
+                   "The real records are in Supabase.")
+    if h["write_fallbacks"]:
+        out.append(f"{h['write_fallbacks']} audit entries since the last restart could NOT be saved to Supabase "
+                   f"(last error: {h['last_write_error'] or 'unknown'} at {h['last_write_error_at'] or '?'}). "
+                   "They were written to a temporary local file that is erased on the next redeploy. "
+                   "They are shown below marked [NOT IN SUPABASE]. Copy them somewhere safe now.")
+    return out
 
 
 def append_audit_entry(entry):
@@ -4485,8 +4746,55 @@ def get_audit():
     session = verify_session_token(str(data.get("token", "")))
     if not session or session.get("role") != "admin":
         return jsonify({"error": "Unauthorized, admin access required"}), 403
-    log_list = list(reversed(load_audit_log()))   # most recent first
-    return jsonify({"success": True, "count": len(log_list), "entries": log_list})
+    entries, source, read_error = load_audit_log_ex()
+    with _audit_health_lock:
+        had_fallbacks = _audit_health["write_fallbacks"] > 0
+    if SUPABASE_ENABLED and source == "supabase" and had_fallbacks:
+        # Entries that could not be saved to Supabase live only in the local file. Show them,
+        # marked, so an admin can see and copy them before the next redeploy erases them.
+        have = {(e.get("timestamp"), e.get("username"), e.get("action")) for e in entries}
+        for e in _read_audit_file():
+            if (e.get("timestamp"), e.get("username"), e.get("action")) not in have:
+                e = dict(e)
+                e["detail"] = "[NOT IN SUPABASE] " + str(e.get("detail", ""))
+                entries.append(e)
+        entries.sort(key=lambda e: str(e.get("timestamp", "")))
+    log_list = list(reversed(entries))   # most recent first
+    return jsonify({"success": True, "count": len(log_list), "entries": log_list,
+                    "backend": "supabase" if source == "supabase" else "local file (erased on redeploy)",
+                    "warnings": audit_warnings(source, read_error)})
+
+
+# Actions the browser may record about what an investigator did with a finished run.
+CLIENT_AUDIT_ACTIONS = {"EXPORT_TXT", "PRINT_REPORT", "AI_ANALYSIS"}
+
+
+@app.route("/api/audit/event", methods=["POST"])
+def audit_event():
+    data = request.get_json(silent=True) or {}
+    session = verify_session_token(str(data.get("token", "")))
+    if not session:
+        return jsonify({"error": "Authentication required"}), 401
+    action = str(data.get("action", ""))
+    if action not in CLIENT_AUDIT_ACTIONS:
+        return jsonify({"error": "Unknown action"}), 400
+    job_id = str(data.get("job_id", ""))[:60]
+    if not re.fullmatch(r"job_[A-Za-z0-9_-]{1,50}", job_id):
+        job_id = ""
+    job = jobs.get(job_id) if job_id else None
+    if job and (job.get("owner") == session["username"] or session.get("role") == "admin"):
+        target = job.get("audit_target", "")
+        mods = ",".join(job.get("audit_modules", []))
+        detail = f"Job={job_id} | Modules={mods} | Case={job.get('audit_case') or 'none'}"
+    else:
+        # The job is gone from the server (restart or older than an hour), so the target
+        # below is what the browser reported, not something the server can confirm.
+        target = str(data.get("target", ""))[:200]
+        detail = (f"Job={job_id or 'unknown'} (no longer on server) | target as reported by the browser"
+                  f" | Case={clean_case_no(data.get('case_no', '')) or 'none'} (as reported by the browser)")
+    log_auth_event(session["username"], action, detail, _client_ip(),
+                   name=session.get("name", ""), target=target)
+    return jsonify({"success": True})
 
 
 ALLOWED_TYPES = {"PERSON", "COMPANY", "DOMAIN", "IP", "EMAIL", "USERNAME", "PHONE", "PLATE", "LOCATION"}
@@ -4557,23 +4865,30 @@ def investigate():
             selected_modules.append(m)
     selected_modules = selected_modules[:25]
 
+    case_no = clean_case_no(data.get("case_no", ""))
     ip = _client_ip()
-    log_auth_event(
-        session["username"], "SEARCH",
-        f"Type={target_type} | Modules={len(selected_modules)} | DOB={'yes' if dob else 'no'} | SSN={'yes' if ssn else 'no'} | OLN={'yes' if oln else 'no'}",
-        ip, name=session["name"], target=target
-    )
-
     purge_old_jobs()
     job_id = "job_" + secrets.token_urlsafe(16)
+    log_auth_event(
+        session["username"], "SEARCH",
+        f"Job={job_id} | Type={target_type} | Modules={','.join(selected_modules)} "
+        f"| Case={case_no or 'none'} | DOB={'yes' if dob else 'no'} | SSN={'yes' if ssn else 'no'} | OLN={'yes' if oln else 'no'}",
+        ip, name=session["name"], target=target
+    )
+    started_at = datetime.utcnow().isoformat(timespec="seconds") + "Z"   # same clock as every module's ran_at
     new_job(job_id, owner=session["username"])
+    jobs[job_id]["started_at"] = started_at
+    jobs[job_id]["audit_target"] = target
+    jobs[job_id]["audit_case"] = case_no
+    jobs[job_id]["audit_modules"] = list(selected_modules)
     threading.Thread(
         target=run_investigation,
         args=(job_id, target, target_type, selected_modules, dob, ssn, oln),
         kwargs={"extra": extra},
         daemon=True
     ).start()
-    return jsonify({"job_id": job_id})
+    return jsonify({"job_id": job_id, "started_at": started_at,
+                    "app_commit": APP_COMMIT, "sherlock_version": SHERLOCK_VERSION})
 
 
 @app.route("/api/stream/<job_id>")
@@ -4626,8 +4941,11 @@ def health():
     tools["holehe"] = tools["holehe"] or importlib.util.find_spec("holehe") is not None
     return jsonify({
         "status": "ok",
+        "version": {"commit": APP_COMMIT, "sherlock": SHERLOCK_VERSION},
         "tools": tools,
-        "audit_backend": "supabase" if SUPABASE_ENABLED else "local_file (not persistent across deploys)"
+        "audit_backend": "supabase" if SUPABASE_ENABLED else "local_file (not persistent across deploys)",
+        # True when any audit entry since the last restart could not be saved to Supabase.
+        "audit_degraded": bool(_audit_health["write_fallbacks"] or _audit_health["last_read_error"])
     })
 
 
