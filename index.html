@@ -265,8 +265,13 @@ select.idf{cursor:pointer;}
       </div>
       <div style="margin-top:auto;display:flex;flex-direction:column;gap:8px;">
         <button class="ai-btn" id="aiBtn" onclick="analyzeWithAI()" disabled>⚡ ANALYZE WITH AI</button>
+        <select id="reportMode" class="idf" title="Which report EXPORT and PRINT / PDF produce" style="width:100%;flex:none;">
+          <option value="full">Report: full</option>
+          <option value="findings">Report: findings only</option>
+        </select>
         <button class="exp-btn" id="expBtn" onclick="exportReport()" disabled>⬇ EXPORT</button>
         <button class="exp-btn" id="printBtn" onclick="printReport()" disabled>🖨 PRINT / PDF</button>
+        <button class="exp-btn" id="saveBtn" onclick="savePdf()" disabled>💾 SAVE PDF</button>
         <div style="font-family:Share Tech Mono,monospace;font-size:9px;color:var(--dim);text-align:center;line-height:1.7;margin-top:4px;">
           Parallel execution<br>
           22 OSINT modules<br>
@@ -487,6 +492,7 @@ async function runInvestigation() {
   document.getElementById('runBtn').textContent = '⏳ RUNNING';
   document.getElementById('expBtn').disabled = true;
   document.getElementById('printBtn').disabled = true;
+  document.getElementById('saveBtn').disabled = true;
   document.getElementById('aiBtn').disabled = true;
 
   addHistory(query);
@@ -657,6 +663,7 @@ async function runInvestigation() {
   document.getElementById('runBtn').textContent = '▶ INVESTIGATE';
   document.getElementById('expBtn').disabled = false;
   document.getElementById('printBtn').disabled = false;
+  document.getElementById('saveBtn').disabled = false;
   document.getElementById('aiBtn').disabled = false;
   running = false;
 }
@@ -708,8 +715,8 @@ function linkifyInto(el, text) {
 const STATUS_LABEL = { live: '✓ LIVE DATA', links: '↗ LINKS ONLY', partial: '⚠ PARTIAL', unavailable: '✗ UNAVAILABLE' };
 const STATUS_WORD = { live: 'LIVE DATA', links: 'LINKS ONLY', partial: 'PARTIAL', unavailable: 'UNAVAILABLE' };
 const STATUS_LEGEND = [
-  ['LIVE DATA', 'at least one live source answered. This does not mean a match was found.'],
-  ['LINKS ONLY', 'no live lookup was made. The section holds search links to open by hand.'],
+  ['LIVE DATA', 'at least one live source answered with usable data. This does not mean a match was found.'],
+  ['LINKS ONLY', 'no usable live data. Either no live lookup was made, or the one made answered with nothing usable. The section holds search links to open by hand.'],
   ['PARTIAL', 'some lookups failed or ran out of time. Anything missing was NOT searched.'],
   ['UNAVAILABLE', 'every lookup failed, or the module gave no result. This is NOT a negative result.'],
 ];
@@ -727,6 +734,7 @@ function sourceLine(s) {
   const name = TOOL_LABEL[s.name] || s.name;
   const why = s.why ? ` (${s.why})` : '';
   if (s.state === 'live') return `${name}: answered`;
+  if (s.state === 'empty') return `${name}: answered, but with nothing usable${s.why ? ' (' + s.why.replace(/^answered (with )?/, '') + ')' : ''}`;
   if (s.state === 'partial') {
     // A tool that hit its time limit: say so in plain words.
     const lim = /timed out after (\d+)s/.exec(s.why || '');
@@ -744,7 +752,11 @@ function sourcesSummary(meta) {
     return meta.status === 'links' ? 'No live lookup was made. This section holds search links to open by hand.'
                                    : 'No live source answered.';
   }
-  return 'Live sources: ' + meta.sources.map(sourceLine).join('; ');
+  const list = meta.sources.map(sourceLine).join('; ');
+  if (meta.status === 'links') {
+    return 'No usable live data. ' + list + '. This section holds search links to open by hand.';
+  }
+  return 'Live sources: ' + list;
 }
 
 function showSources(id, meta) {
@@ -833,6 +845,7 @@ function clearAll() {
   setProgress(false);
   document.getElementById('expBtn').disabled = true;
   document.getElementById('printBtn').disabled = true;
+  document.getElementById('saveBtn').disabled = true;
   document.getElementById('aiBtn').disabled = true;
   renderModules();
 }
@@ -944,7 +957,7 @@ function runTimeInfo() {
 }
 
 // Everything the report shows, in one place, so the .txt file and the printed copy agree.
-function buildReport() {
+function buildReport(mode) {
   const t = runTimeInfo();
   const sections = runMods.map(id => {
     const meta = allMeta[id] || { status: 'unavailable', sources: [], ran_at: null };
@@ -964,29 +977,48 @@ function buildReport() {
     startedLabel: t.startedLabel, started: t.started, generated: t.generated,
     jobId: lastJobId || 'not available',
     version: versionLine(),
+    mode: mode === 'findings' ? 'findings' : 'full',
     identifiers: runIdentifiers, sections,
   };
 }
 
+// "Findings only": header, source status and only the sections with live results or failures.
+// A section that returned only search links is listed by name, not printed.
+const FINDINGS_NOTE = 'Findings only. Sections that returned only search links are listed by name and not printed. Use the full report for those links.';
+function reportMode() {
+  const el = document.getElementById('reportMode');
+  return el && el.value === 'findings' ? 'findings' : 'full';
+}
+const isLinksOnly = s => s.status === 'LINKS ONLY';
+
 function reportAsText(r) {
+  const findings = r.mode === 'findings';
   const bar = '='.repeat(50);
-  let o = `FIVE T OSINT REPORT\n${bar}\n`;
+  let o = `FIVE T OSINT REPORT${findings ? ' - FINDINGS ONLY' : ''}\n${bar}\n`;
   if (r.caseNo) o += `Case / matter no.: ${r.caseNo}\n`;
   o += `Target: ${r.target}\nType: ${r.type}\n`;
   o += `Run by: ${r.operator}\n`;
   o += `${r.startedLabel}: ${r.started}\n`;
   o += `Report generated: ${r.generated}\n`;
+  o += `Report type: ${findings ? FINDINGS_NOTE : 'Full report'}\n`;
   o += `Job ID: ${r.jobId}\n`;
   r.identifiers.forEach(line => { o += line + '\n'; });
   o += `${bar}\nNOTE: ${LEADS_NOTE}\n${bar}\n\nSOURCE STATUS\n${'-'.repeat(30)}\n`;
   r.sections.forEach(s => { o += `${s.name}: ${s.status}\n`; });
   o += '\nWhat the statuses mean:\n';
   STATUS_LEGEND.forEach(([k, v]) => { o += `  ${k}: ${v}\n`; });
-  r.sections.forEach(s => {
+  r.sections.filter(s => !(findings && isLinksOnly(s))).forEach(s => {
     o += `\n\n${s.name.toUpperCase()} - ${s.status}${s.ranAt ? ' - finished ' + finishedLine(s.ranAt) : ''}\n${'-'.repeat(30)}\n`;
     if (s.sources) o += s.sources + '\n\n';
     o += `${s.content}\n`;
   });
+  if (findings) {
+    const lo = r.sections.filter(isLinksOnly);
+    if (lo.length) {
+      o += `\n\nLINKS-ONLY SECTIONS (listed by name, not printed here)\n${'-'.repeat(30)}\n`;
+      lo.forEach(s => { o += `${s.name} - LINKS ONLY\n`; });
+    }
+  }
   o += `\n${bar}\n${LEADS_NOTE}\n${bar}\n${r.version}\n`;
   if (r.caseNo) o += `Case / matter no.: ${r.caseNo}\n`;
   return o;
@@ -998,81 +1030,275 @@ function logClientEvent(action) {
     fetch(`${BACKEND}/api/audit/event`, {
       method: 'POST', keepalive: true,
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: authToken || '', action, job_id: lastJobId, target: runTarget, case_no: runCase })
+      body: JSON.stringify({ token: authToken || '', action, job_id: lastJobId, target: runTarget, case_no: runCase, mode: reportMode() })
     }).catch(() => {});
   } catch (_) {}
 }
 
 function exportReport() {
   if (!Object.keys(allResults).length && !Object.keys(allMeta).length) return;
-  const r = buildReport();
+  const r = buildReport(reportMode());
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([reportAsText(r)], { type: 'text/plain' }));
-  a.download = `fivet_${r.target.replace(/[^A-Za-z0-9_-]+/g,'_').replace(/^_+|_+$/g,'').slice(0,60) || 'report'}.txt`;
+  a.download = `fivet_${r.target.replace(/[^A-Za-z0-9_-]+/g,'_').replace(/^_+|_+$/g,'').slice(0,60) || 'report'}${r.mode === 'findings' ? '_findings' : ''}.txt`;
   a.click();
   logClientEvent('EXPORT_TXT');
 }
 
-// A clean copy for the case file. Opens a plain page and the browser's print box,
-// where "Save as PDF" gives a PDF.
+// ---------------- PDF report ----------------
+// The report is written as a real PDF file instead of going through the browser's print box. That way
+// there is no browser header ("about:blank"), our footer is on every page, and page numbers work in
+// every browser. Text is set in the PDF's built-in Courier and Helvetica fonts.
+const PDFG = { W: 612, H: 792, ML: 54, MR: 54, MT: 54, MB: 70, BODY: 8.5 };
+const PDF_WIN = { '\u2022': 0x95, '\u2013': 0x96, '\u2014': 0x97, '\u2018': 0x91, '\u2019': 0x92, '\u201c': 0x93, '\u201d': 0x94, '\u2026': 0x85, '\u20ac': 0x80 };
+const PDF_SUB = { '\u2605': '*', '\u2606': '*', '\u26a0': '!', '\u2713': '+', '\u2714': '+', '\u2717': 'x', '\u2718': 'x',
+                  '\u2197': '->', '\u2192': '->', '\u2190': '<-', '\u25cf': '*', '\u2500': '-', '\u2501': '-', '\u2550': '=',
+                  '\u00a0': ' ', '\u202f': ' ', '\u2009': ' ' };
+
+// Reduce text to what the PDF's built-in fonts can show (Windows Latin-1); anything else becomes '?'.
+function pdfText(s) {
+  let o = '';
+  for (const ch of String(s == null ? '' : s)) {
+    const c = ch.codePointAt(0);
+    if (PDF_WIN[ch] !== undefined) o += String.fromCharCode(PDF_WIN[ch]);
+    else if (PDF_SUB[ch] !== undefined) o += PDF_SUB[ch];
+    else if (c >= 32 && c < 127) o += ch;
+    else if (c >= 161 && c <= 255) o += ch;
+    else if (c === 9) o += '    ';
+    else if (c < 32 || c === 127) o += '';
+    else o += '?';
+  }
+  return o;
+}
+const pdfEsc = s => s.replace(/[\\()]/g, '\\$&');
+
+// Lays the report out on Letter pages. Returns [{ ops: [...], links: [{rect, url}] }].
+function pdfLayout(r) {
+  const G = PDFG, findings = r.mode === 'findings';
+  const pages = [];
+  let pg = null, y = 0;
+  const newPage = () => { pg = { ops: [], links: [] }; pages.push(pg); y = G.H - G.MT; };
+  const room = h => { if (!pg || y - h < G.MB) newPage(); };
+  const f2 = n => n.toFixed(2);
+  const text = (font, size, x, base, str) => pg.ops.push(`BT /${font} ${size} Tf 1 0 0 1 ${f2(x)} ${f2(base)} Tm (${pdfEsc(str)}) Tj ET`);
+  const rule = (x1, x2, yy, w) => pg.ops.push(`${w || 0.5} w ${f2(x1)} ${f2(yy)} m ${f2(x2)} ${f2(yy)} l S`);
+  const urlRanges = str => {
+    const out = [], re = /https?:\/\/[^\s<>"']+/g;
+    let m;
+    while ((m = re.exec(str)) !== null) {
+      let u = m[0];
+      const t = u.match(/[.,;:!?)\]}]+$/);
+      if (t) u = u.slice(0, u.length - t[0].length);
+      out.push([m.index, m.index + u.length, u]);
+      re.lastIndex = m.index + u.length;
+    }
+    return out;
+  };
+  // Courier is monospaced: a line holds exactly floor(width / (0.6 * size)) characters.
+  const wrap = (str, cols) => {
+    const segs = [];
+    let i = 0;
+    const n = str.length;
+    if (n === 0) return [[0, 0]];
+    while (i < n) {
+      if (n - i <= cols) { segs.push([i, n]); break; }
+      const sp = str.lastIndexOf(' ', i + cols);
+      if (sp > i + Math.floor(cols * 0.4)) { segs.push([i, sp]); i = sp + 1; }
+      else { segs.push([i, i + cols]); i += cols; }
+    }
+    return segs;
+  };
+  const para = (raw, o = {}) => {
+    const size = o.size || G.BODY, font = o.font || 'F1', cw = 0.6 * size, lh = size * 1.28;
+    const x0 = G.ML + (o.indent || 0) * cw;
+    const cols = Math.floor((G.W - G.MR - x0) / cw);
+    const str = pdfText(raw).replace(/\s+$/, '');
+    const ranges = urlRanges(str);
+    wrap(str, cols).forEach(([a, b]) => {
+      room(lh);
+      const base = y - size;
+      if (b > a) text(font, size, x0, base, str.slice(a, b));
+      ranges.forEach(([ua, ub, url]) => {
+        const lo = Math.max(a, ua), hi = Math.min(b, ub);
+        if (hi > lo && /^[\x20-\x7e]+$/.test(url)) {
+          const x1 = x0 + (lo - a) * cw, x2 = x0 + (hi - a) * cw;
+          pg.links.push({ rect: [x1, base - 2, x2, base + size], url });
+          rule(x1, x2, base - 1.2, 0.4);
+        }
+      });
+      y -= lh;
+    });
+  };
+  const gap = h => { room(h); y -= h; };
+  const heading = (str, size) => {
+    size = size || 11;
+    room(size * 2 + 4 * G.BODY * 1.28);
+    text('F3', size, G.ML, y - size, pdfText(str));
+    y -= size + 3;
+    rule(G.ML, G.W - G.MR, y, 0.6);
+    y -= 6;
+  };
+  const box = str => {
+    const size = 9, cw = 0.6 * size, lh = size * 1.3, pad = 6;
+    const cols = Math.floor((G.W - G.ML - G.MR - 2 * pad) / cw);
+    const s2 = pdfText(str);
+    const lines = wrap(s2, cols);
+    const h = lines.length * lh + 2 * pad;
+    room(h + 6);
+    pg.ops.push(`1.4 w ${f2(G.ML)} ${f2(y - h)} ${f2(G.W - G.ML - G.MR)} ${f2(h)} re S`);
+    lines.forEach(([a, b], k) => text('F2', size, G.ML + pad, y - pad - size - k * lh, s2.slice(a, b)));
+    y -= h + 8;
+  };
+  const labelRow = (label, value) => {
+    const size = G.BODY, cw = 0.6 * size, lh = size * 1.28, lab = 22;
+    const x1 = G.ML + lab * cw;
+    const cols = Math.floor((G.W - G.MR - x1) / cw);
+    const v = pdfText(value);
+    wrap(v, cols).forEach(([a, b], k) => {
+      room(lh);
+      if (k === 0) text('F2', size, G.ML, y - size, pdfText(label));
+      if (b > a) text('F1', size, x1, y - size, v.slice(a, b));
+      y -= lh;
+    });
+  };
+
+  newPage();
+  text('F3', 18, G.ML, y - 18, pdfText('FIVE T OSINT REPORT' + (findings ? ' - FINDINGS ONLY' : '')));
+  y -= 28;
+  if (r.caseNo) labelRow('Case / matter no.', r.caseNo);
+  labelRow('Target', r.target);
+  labelRow('Type', r.type);
+  labelRow('Run by', r.operator);
+  labelRow(r.startedLabel, r.started);
+  labelRow('Report generated', r.generated);
+  labelRow('Report type', findings ? FINDINGS_NOTE : 'Full report');
+  labelRow('Job ID', r.jobId);
+  r.identifiers.forEach(l => { const i = l.indexOf(': '); labelRow(l.slice(0, i), l.slice(i + 2)); });
+  gap(8);
+  box('NOTE: ' + LEADS_NOTE);
+
+  heading('Source status');
+  r.sections.forEach(s => {
+    const size = G.BODY, cw = 0.6 * size, lh = size * 1.28;
+    room(2 * lh);
+    text('F1', size, G.ML, y - size, pdfText(s.name));
+    text('F2', size, G.ML + 32 * cw, y - size, pdfText(s.status));
+    y -= lh;
+    para('  finished ' + (s.ranAt ? finishedLine(s.ranAt) : 'not recorded'), { size: 8 });
+  });
+  gap(4);
+  para('What the statuses mean:', { font: 'F2' });
+  STATUS_LEGEND.forEach(([k, v]) => para(`${k}: ${v}`));
+
+  r.sections.filter(s => !(findings && isLinksOnly(s))).forEach(s => {
+    gap(10);
+    heading(`${s.name} - ${s.status}`);
+    if (s.ranAt) para('Finished ' + finishedLine(s.ranAt), { size: 8 });
+    if (s.sources) para(s.sources, { size: 8 });
+    gap(3);
+    let blank = false;
+    String(s.content).split('\n').forEach(ln => {
+      if (ln.trim() === '') { if (!blank) gap(G.BODY * 0.7); blank = true; return; }
+      blank = false;
+      para(ln);
+    });
+  });
+  if (findings) {
+    const lo = r.sections.filter(isLinksOnly);
+    if (lo.length) {
+      gap(10);
+      heading('Links-only sections (listed by name, not printed here)');
+      lo.forEach(s => para(`${s.name} - LINKS ONLY`));
+    }
+  }
+  gap(12);
+  box(LEADS_NOTE);
+
+  // Footer on every page: version line, page number, matter and job.
+  const N = pages.length;
+  pages.forEach((p, i) => {
+    pg = p;
+    rule(G.ML, G.W - G.MR, 58, 0.5);
+    text('F1', 7, G.ML, 46, pdfText(r.version));
+    const pn = `Page ${i + 1} of ${N}`;
+    text('F1', 7, G.W - G.MR - pn.length * 4.2, 46, pn);
+    text('F1', 7, G.ML, 36, pdfText([r.caseNo ? 'Matter ' + r.caseNo : '', 'Job ' + r.jobId, findings ? 'Findings only' : 'Full report'].filter(Boolean).join(' | ')));
+  });
+  return pages;
+}
+
+// Turns laid-out pages into the bytes of a PDF file.
+function pdfFile(pages, title) {
+  const G = PDFG;
+  const objs = [];
+  const add = body => { objs.push(body); return objs.length; };
+  add('');   // 1 catalog (filled in below)
+  add('');   // 2 page tree
+  const fonts = ['Courier', 'Courier-Bold', 'Helvetica-Bold'].map(n => add(`<< /Type /Font /Subtype /Type1 /BaseFont /${n} /Encoding /WinAnsiEncoding >>`));
+  const info = add(`<< /Title (${pdfEsc(pdfText(title))}) /Producer (FIVE T) /CreationDate (D:${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}Z) >>`);
+  const kids = [];
+  pages.forEach(p => {
+    const content = p.ops.join('\n');
+    const cid = add(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+    const aids = p.links.map(l => add(`<< /Type /Annot /Subtype /Link /Rect [${l.rect.map(n => n.toFixed(2)).join(' ')}] /Border [0 0 0] /A << /S /URI /URI (${pdfEsc(l.url)}) >> >>`));
+    kids.push(add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${G.W} ${G.H}] /Resources << /Font << /F1 ${fonts[0]} 0 R /F2 ${fonts[1]} 0 R /F3 ${fonts[2]} 0 R >> >> /Contents ${cid} 0 R${aids.length ? ' /Annots [' + aids.map(a => a + ' 0 R').join(' ') + ']' : ''} >>`));
+  });
+  objs[0] = '<< /Type /Catalog /Pages 2 0 R >>';
+  objs[1] = `<< /Type /Pages /Count ${kids.length} /Kids [${kids.map(k => k + ' 0 R').join(' ')}] >>`;
+  let out = '%PDF-1.4\n%\u00e2\u00e3\u00cf\u00d3\n';
+  const offsets = [];
+  objs.forEach((b, i) => { offsets.push(out.length); out += `${i + 1} 0 obj\n${b}\nendobj\n`; });
+  const xref = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offsets.map(o => String(o).padStart(10, '0') + ' 00000 n \n').join('');
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R /Info ${info} 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  const bytes = new Uint8Array(out.length);
+  for (let i = 0; i < out.length; i++) bytes[i] = out.charCodeAt(i) & 0xff;
+  return bytes;
+}
+
+function buildReportPdf(r) {
+  return pdfFile(pdfLayout(r), 'FIVE T OSINT Report - ' + r.target);
+}
+
+// A clean copy for the case file: a real PDF that opens in a new tab, where it can be printed or saved.
 function printReport() {
   if (!Object.keys(allResults).length && !Object.keys(allMeta).length) return;
-  const r = buildReport();
-  const win = window.open('', '_blank');
-  if (!win) { alert('Allow pop-ups to print the report.'); return; }
-  // Page numbers and the version line print in the page margin (Chrome and Edge). The same
-  // version line is also printed once at the end, for browsers that ignore margin boxes.
-  const cssText = (v) => '"' + String(v).replace(/[^A-Za-z0-9 ._#()|:,\/-]/g, '') + '"';
-  const css = '@page{margin:16mm 16mm 22mm}@page{@bottom-left{content:' + cssText(r.version) + ';font:8pt Arial,sans-serif;color:#333}'
-    + '@bottom-right{content:"Page " counter(page) " of " counter(pages);font:8pt Arial,sans-serif;color:#333}'
-    + (r.caseNo ? '@bottom-center{content:' + cssText('Matter ' + r.caseNo) + ';font:8pt Arial,sans-serif;color:#333}' : '') + '}'
-    + 'body{font-family:Arial,Helvetica,sans-serif;color:#000;background:#fff;margin:0;padding:16px;font-size:11pt}'
-    + 'h1{font-size:18pt;margin:0 0 6px}h2{font-size:12pt;margin:18px 0 4px;border-bottom:1px solid #999;padding-bottom:2px;page-break-after:avoid}'
-    + 'table{border-collapse:collapse;width:100%;font-size:10pt;margin:6px 0}th,td{border:1px solid #999;padding:4px 6px;text-align:left;vertical-align:top}'
-    + 'th{background:#eee}.meta td:first-child{width:26%;font-weight:bold;background:#f5f5f5}'
-    + '.note{border:2px solid #000;padding:6px 8px;margin:10px 0;font-weight:bold}'
-    + 'pre{white-space:pre-wrap;word-break:break-word;font-family:Consolas,monospace;font-size:9.5pt;margin:4px 0}'
-    + '.src{font-size:9.5pt;color:#333;margin:2px 0 4px}.legend{font-size:9pt;color:#333;margin:4px 0}'
-    + '.noprint{margin-bottom:12px;padding:6px 12px;font-size:11pt}a{color:#003399;word-break:break-all}'
-    + '@media print{.noprint{display:none}}';
-  win.document.write('<!DOCTYPE html><html><head><meta charset="utf-8"><title>FIVE T Report</title><style>' + css + '</style></head><body></body></html>');
-  win.document.close();
-  const d = win.document;
-  d.title = 'FIVE T Report - ' + r.target;
-  const el = (tag, text, cls) => { const e = d.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
-  const body = d.body;
-  const btn = el('button', 'Print / Save as PDF', 'noprint');
-  btn.addEventListener('click', () => win.print());
-  body.appendChild(btn);
-  body.appendChild(el('h1', 'FIVE T OSINT REPORT'));
-  const meta = el('table', null, 'meta');
-  (r.caseNo ? [['Case / matter no.', r.caseNo]] : [])
-    .concat([['Target', r.target], ['Type', r.type], ['Run by', r.operator],
-   [r.startedLabel, r.started], ['Report generated', r.generated], ['Job ID', r.jobId]])
-    .concat(r.identifiers.map(l => { const i = l.indexOf(': '); return [l.slice(0, i), l.slice(i + 2)]; }))
-    .forEach(([k, v]) => { const tr = el('tr'); tr.appendChild(el('td', k)); tr.appendChild(el('td', v)); meta.appendChild(tr); });
-  body.appendChild(meta);
-  body.appendChild(el('div', 'NOTE: ' + LEADS_NOTE, 'note'));
-  body.appendChild(el('h2', 'Source status'));
-  const tbl = el('table');
-  const hr = el('tr'); ['Source', 'Status', 'Finished (local time, then UTC)'].forEach(h => hr.appendChild(el('th', h))); tbl.appendChild(hr);
-  r.sections.forEach(s => {
-    const tr = el('tr'); tr.appendChild(el('td', s.name)); tr.appendChild(el('td', s.status)); tr.appendChild(el('td', s.ranAt ? finishedLine(s.ranAt) : '-')); tbl.appendChild(tr);
-  });
-  body.appendChild(tbl);
-  STATUS_LEGEND.forEach(([k, v]) => body.appendChild(el('div', k + ': ' + v, 'legend')));
-  r.sections.forEach(s => {
-    body.appendChild(el('h2', s.name + ' - ' + s.status));
-    if (s.sources) body.appendChild(el('div', s.sources, 'src'));
-    const pre = el('pre');
-    linkifyInto(pre, s.content);
-    body.appendChild(pre);
-  });
-  body.appendChild(el('div', LEADS_NOTE, 'note'));
-  body.appendChild(el('div', r.version + (r.caseNo ? ' | Case / matter no. ' + r.caseNo : ''), 'legend'));
+  const r = buildReport(reportMode());
+  let bytes;
+  try { bytes = buildReportPdf(r); }
+  catch (e) { alert('The PDF report could not be built: ' + (e && e.message ? e.message : e)); return; }
+  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+  const win = window.open(url, '_blank');
+  if (!win) downloadPdf(url, r);   // pop-ups blocked: save the file instead
   logClientEvent('PRINT_REPORT');
-  win.focus();
-  setTimeout(() => { try { win.print(); } catch (_) {} }, 400);
+}
+
+// FIVE-T_<matter or no-matter>_<target>_<YYYY-MM-DD>.pdf, with anything unsafe removed from each part.
+function safeNamePart(v, max) {
+  return String(v || '').trim().replace(/\s+/g, '-').replace(/[^A-Za-z0-9._-]/g, '').replace(/[-_.]{2,}/g, m => m[0])
+    .replace(/^[-_.]+|[-_.]+$/g, '').slice(0, max);
+}
+function pdfFileName(r, when) {
+  const d = when || new Date();
+  const ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return `FIVE-T_${safeNamePart(r.caseNo, 40) || 'no-matter'}_${safeNamePart(r.target, 40) || 'no-target'}_${ymd}.pdf`;
+}
+function downloadPdf(url, r) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = pdfFileName(r);
+  a.click();
+}
+
+// Saves the PDF report to disk under the standard name.
+function savePdf() {
+  if (!Object.keys(allResults).length && !Object.keys(allMeta).length) return;
+  const r = buildReport(reportMode());
+  let bytes;
+  try { bytes = buildReportPdf(r); }
+  catch (e) { alert('The PDF report could not be built: ' + (e && e.message ? e.message : e)); return; }
+  downloadPdf(URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' })), r);
+  logClientEvent('PRINT_REPORT');
 }
 
 // Removes every SSN and driver's license number from text that is about to leave this tool.

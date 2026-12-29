@@ -177,10 +177,26 @@ def record_source(name, result, why=""):
     if not key or not name:
         return
     with _ledger_lock:
-        s = _ledger.setdefault(key, {}).setdefault(name, {"ok": 0, "fail": 0, "partial": 0, "why": ""})
+        s = _ledger.setdefault(key, {}).setdefault(name, {"ok": 0, "fail": 0, "partial": 0, "empty": 0, "why": ""})
         s[result] += 1
         if why and result != "ok":
             s["why"] = str(why)[:160]
+
+
+def record_unusable(name, why=""):
+    """A source answered (HTTP 200) but had nothing usable in it. Moves one 'ok' to 'empty' so
+    the card does not claim live data it does not have."""
+    key = getattr(_ctx, "key", None)
+    if not key or not name:
+        return
+    with _ledger_lock:
+        s = _ledger.get(key, {}).get(name)
+        if not s:
+            return
+        if s["ok"] > 0:
+            s["ok"] -= 1
+        s["empty"] += 1
+        s["why"] = str(why)[:160]
 
 
 def _cmd_source_name(cmd):
@@ -199,29 +215,89 @@ def module_source_summary(job_id, mod_id):
         raw = {k: dict(v) for k, v in _ledger.get((job_id, mod_id), {}).items()}
     sources = []
     for name, c in raw.items():
+        c.setdefault("empty", 0)
         if c["ok"] and not c["fail"] and not c["partial"]:
             state = "live"
+        elif not c["ok"] and not c["partial"] and not c["fail"] and c["empty"]:
+            state = "empty"          # answered, but nothing usable in the answer
         elif not c["ok"] and not c["partial"]:
             state = "unavailable"
         else:
             state = "partial"
         sources.append({"name": name, "state": state, "ok": c["ok"], "failed": c["fail"],
-                        "partial": c["partial"], "why": c["why"] if state != "live" else ""})
+                        "partial": c["partial"], "empty": c["empty"],
+                        "why": c["why"] if state != "live" else ""})
     sources.sort(key=lambda x: x["name"])
     if not sources:
         return sources, "links"
     states = {x["state"] for x in sources}
-    if states == {"live"}:
+    if not (states & {"live", "partial"}):
+        if states == {"empty"}:
+            return sources, "links"          # nothing usable came back: only the search links remain
+        if states == {"unavailable"}:
+            return sources, "unavailable"
+        return sources, "partial"            # some answered with nothing, some failed
+    if states <= {"live", "empty"}:
         return sources, "live"
-    if states == {"unavailable"}:
-        return sources, "unavailable"
     return sources, "partial"
 
 
-def run_cmd(cmd, timeout=60):
+def _run_cmd_timed(cmd, timeout, stamps, src):
+    """Same results as run_cmd, and also records (seconds since start, line) for every line the tool
+    prints, so the caller can report how long each stage took."""
+    t0 = time.monotonic()
+    try:
+        p = subprocess.Popen(cmd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             encoding="utf-8", errors="replace", env=_CHILD_ENV, bufsize=1)
+    except FileNotFoundError:
+        prog = cmd[0] if isinstance(cmd, (list, tuple)) and cmd else str(cmd)
+        record_source(src, "fail", "not installed on this server")
+        return "", f"Command not found: {prog}", 1
+    except Exception as e:
+        record_source(src, "fail", str(e))
+        return "", str(e), 1
+    out_lines, err_parts = [], []
+
+    def read_out():
+        for ln in p.stdout:
+            out_lines.append(ln)
+            stamps.append((time.monotonic() - t0, ln.rstrip("\r\n")))
+
+    def read_err():
+        err_parts.append(p.stderr.read())
+    readers = [threading.Thread(target=read_out, daemon=True), threading.Thread(target=read_err, daemon=True)]
+    for t in readers:
+        t.start()
+    timed_out = False
+    try:
+        p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        p.kill()
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            pass
+    for t in readers:
+        t.join(5)
+    stdout, stderr = "".join(out_lines).strip(), "".join(err_parts).strip()
+    if timed_out:
+        record_source(src, "partial" if stdout else "fail", f"timed out after {timeout}s")
+        return stdout, "Timed out", 1
+    if p.returncode == 0:
+        record_source(src, "ok")
+    else:
+        err = (stderr or stdout).splitlines()
+        record_source(src, "fail", (err[-1] if err else f"exit code {p.returncode}"))
+    return stdout, stderr, p.returncode
+
+
+def run_cmd(cmd, timeout=60, stamps=None):
     # cmd MUST be a list of arguments (no shell). This avoids shell-injection
     # and quoting bugs (e.g. names with apostrophes).
     src = _cmd_source_name(cmd)
+    if stamps is not None:
+        return _run_cmd_timed(cmd, timeout, stamps, src)
     try:
         r = subprocess.run(cmd, shell=False, capture_output=True, text=True, timeout=timeout,
                            env=_CHILD_ENV)
@@ -592,6 +668,9 @@ SHERLOCK_PRIORITY = [
     "Gravatar", "GitHub", "Imgur", "Medium", "SoundCloud", "Spotify", "Vimeo", "Strava",
 ]
 SHERLOCK_SITE_TIMEOUT = 8          # seconds to wait per site
+# Sites that are not a social account. HudsonRock looks a name up in stolen infostealer data;
+# BreachSta.rs Forum is a data-leak forum. Pastebin and Justpaste stay in.
+SHERLOCK_EXCLUDE = {"hudsonrock", "breachsta.rs forum"}
 
 
 def _sherlock_list_ok(d):
@@ -633,8 +712,9 @@ def _sherlock_site_lists():
 
 def _split_sherlock_sites(sites):
     """Returns (priority_sites, other_sites_in_random_order, missing_priority_names).
-    Adult sites are left out of both passes."""
-    clean = {k: v for k, v in sites.items() if k != "$schema" and not v.get("isNSFW")}
+    Adult sites and the excluded non-account sites are left out of both passes."""
+    clean = {k: v for k, v in sites.items()
+             if k != "$schema" and not v.get("isNSFW") and k.lower() not in SHERLOCK_EXCLUDE}
     by_lower = {k.lower(): k for k in clean}
     pass1, missing = {}, []
     for name in SHERLOCK_PRIORITY:
@@ -656,8 +736,11 @@ def _sherlock_run(cmd, target, ordered_sites, tmp, budget):
     path = os.path.join(tmp, "sites.json")
     with open(path, "w", encoding="utf-8") as f:
         json.dump(ordered_sites, f)
+    stamps = []
+    t_start = time.monotonic()
     so, se, rc = run_cmd(cmd + [target, "--json", path, "--timeout", str(SHERLOCK_SITE_TIMEOUT),
-                                "--print-all", "--no-color", "--folderoutput", tmp], timeout=budget)
+                                "--print-all", "--no-color", "--folderoutput", tmp], timeout=budget, stamps=stamps)
+    elapsed = time.monotonic() - t_start
     seen = {}   # site name -> ("found", line) | ("notfound", "") | ("error", reason)
     for line in strip_ansi(so).splitlines():
         line = line.strip()
@@ -669,7 +752,45 @@ def _sherlock_run(cmd, target, ordered_sites, tmp, budget):
             seen[name.strip()] = ("notfound", "") if msg.startswith("Not Found") else ("error", msg or "no answer")
     err_text = (strip_ansi(se) or strip_ansi(so)).strip().splitlines()
     return {"seen": seen, "timed_out": se == "Timed out", "rc": rc,
-            "reason": (err_text[-1][:200] if err_text else f"exit code {rc}")}
+            "reason": (err_text[-1][:200] if err_text else f"exit code {rc}"),
+            "stamps": stamps, "elapsed": elapsed}
+
+
+def _sherlock_timing(run, names1, names2, budget):
+    """One line: how long startup, pass 1 and pass 2 each took. Measured by when Sherlock printed
+    its lines, so a pass includes time spent waiting on slow sites."""
+    stamps = run.get("stamps") or []
+    total = run.get("elapsed")
+    if not stamps or total is None:
+        return "[SHERLOCK TIMING] not measured on this run."
+    secs = lambda x: f"{int(round(x))}s"
+    banner = next((t for t, l in stamps if l.startswith("[*] Checking username")), None)
+    done_at = {}
+    for t, l in stamps:
+        if l.startswith("[+] ") or l.startswith("[-] "):
+            done_at[l[4:].partition(": ")[0].strip()] = t
+    if banner is None and done_at:
+        banner = min(done_at.values())
+    if banner is None:
+        return (f"[SHERLOCK TIMING] Startup did not finish: no site check began in {secs(total)}"
+                + (f" (stopped at the {budget}s limit)." if run.get("timed_out") else "."))
+    got1 = [done_at[n] for n in names1 if n in done_at]
+    got2 = [n for n in names2 if n in done_at]
+    parts = [f"Startup {secs(banner)} (before the first site check began)."]
+    if len(got1) == len(names1) and names1:
+        p1_end = max(got1)
+        parts.append(f"Pass 1 {secs(p1_end - banner)} ({len(names1)} of {len(names1)} sites).")
+    else:
+        p1_end = None
+        parts.append(f"Pass 1 did not finish ({len(got1)} of {len(names1)} sites reported).")
+    if names2:
+        if p1_end is None:
+            parts.append("Pass 2 never started.")
+        else:
+            end_note = f"; stopped at the {budget}s limit" if run.get("timed_out") else ""
+            parts.append(f"Pass 2 {secs(max(total - p1_end, 0))} ({len(got2)} of {len(names2)} sites{end_note}).")
+    parts.append(f"Total {secs(total)}.")
+    return "[SHERLOCK TIMING] " + " ".join(parts)
 
 
 def _sherlock_pass_view(run, names):
@@ -689,7 +810,7 @@ def _sherlock_pass_view(run, names):
             "checked": len(found) + len(errors) + notfound}
 
 
-def _sherlock_label(title, v, run, budget, extra=None):
+def _sherlock_label(title, v, run, budget, extra=None, username=None):
     head = f"[SHERLOCK {title}]"
     unreached = ""
     if v["errors"]:
@@ -714,7 +835,7 @@ def _sherlock_label(title, v, run, budget, extra=None):
     else:
         out.append(f"{head} INCOMPLETE. Sherlock stopped after {v['checked']} of {v['total']} sites "
                    f"({run['reason']}); {left} sites were NOT checked. NOT a negative result. {hits}{unreached}")
-    out.extend(_label_registered_only(v["found"]))
+    out.extend(_label_registered_only(v["found"], username))
     if extra:
         out.append(extra)
     return out
@@ -725,11 +846,30 @@ def _sherlock_label(title, v, run, budget, extra=None):
 _REGISTERED_ONLY = {"discord", "minecraft"}
 
 
-def _label_registered_only(found_lines):
+def _no_profile_page(url, username):
+    """True when the address a hit points to cannot be a profile page: a bare home page (the
+    address does not contain the username at all) or an API / JSON address."""
+    try:
+        p = urllib.parse.urlparse(url)
+    except Exception:
+        return False
+    host, path = (p.netloc or "").lower(), (p.path or "").lower()
+    name = (username or "").lower()
+    if name and name not in url.lower() and urllib.parse.quote(name, safe="").lower() not in url.lower():
+        return True
+    if re.search(r"(^|\.)api[0-9-]*\.", host):
+        return True
+    if re.search(r"(^|/)api([-_.][a-z0-9]+)?(/|$)", path) or re.search(r"(^|/)json(/|$)", path) or path.endswith(".json"):
+        return True
+    return False
+
+
+def _label_registered_only(found_lines, username=None):
     out = []
     for line in found_lines:
-        name = line[4:].partition(": ")[0].strip() if line.startswith("[+] ") else ""
-        if name.lower() in _REGISTERED_ONLY:
+        name, _, url = (line[4:].partition(": ") if line.startswith("[+] ") else ("", "", ""))
+        name, url = name.strip(), url.strip()
+        if name and (name.lower() in _REGISTERED_ONLY or _no_profile_page(url, username)):
             out.append(f"[+] {name}: name is registered, no public profile page to open")
         else:
             out.append(line)
@@ -774,24 +914,28 @@ def _sherlock_lines(target, cmd, budget, checked_out=None):
             checked_out.update(n for n, st in run["seen"].items() if st[0] in ("found", "notfound"))
         source, n_sites, missing, names1, names2 = used
         if source == "live":
-            out.append(f"[SHERLOCK SITE LIST] live list from GitHub, {n_sites} sites. Adult sites are left out.")
+            out.append(f"[SHERLOCK SITE LIST] live list from GitHub, {n_sites} sites. Adult sites, HudsonRock "
+                       "(a stolen-data lookup) and BreachSta.rs Forum (a data-leak forum) are left out.")
         else:
             why = ("the live list could not be used: " + notes["live"]) if notes.get("live") \
                 else (fell_back_why or "unknown reason")
             out.append(f"[SHERLOCK SITE LIST] BUNDLED list, {n_sites} sites (older than the live list, so "
-                       f"newer sites are missing). Why: {why}. Adult sites are left out.")
+                       f"newer sites are missing). Why: {why}. Adult sites, HudsonRock (a stolen-data "
+                       f"lookup) and BreachSta.rs Forum (a data-leak forum) are left out.")
         if missing:
             out.append("[SHERLOCK] Priority sites not in this list, so NOT checked: " + ", ".join(missing) + ".")
         out.append("")
         out.extend(_sherlock_label(f"PASS 1: priority sites ({len(names1)})",
-                                   _sherlock_pass_view(run, names1), run, budget))
+                                   _sherlock_pass_view(run, names1), run, budget, username=target))
         out.append("")
         if names2:
             out.extend(_sherlock_label(f"PASS 2: all other sites ({len(names2)})",
                                        _sherlock_pass_view(run, names2), run, budget,
                                        extra="Sites are checked in random order. Running again may check "
-                                             "sites missed this time."))
+                                             "sites missed this time.", username=target))
             out.append("")
+        out.append(_sherlock_timing(run, names1, names2, budget))
+        out.append("")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return out
@@ -2296,6 +2440,11 @@ def module_social_media(target, job_id, dob="", ssn="", oln="", extra=None):
             if ddg_data.get("AbstractURL"):
                 lines.append(f"Source: {ddg_data['AbstractURL']}")
             lines.append("")
+        else:
+            record_unusable("api.duckduckgo.com", "answered with no summary")
+            lines.append("DuckDuckGo profile summary: the service answered but had no summary for this name, so "
+                         "nothing usable came from it. The links above are search links to open by hand.")
+            lines.append("")
     except Exception as e:
         source_unavailable(lines, "DuckDuckGo profile summary", e)
 
@@ -3122,6 +3271,8 @@ def phone_pattern_analysis(number):
                 return "blocked", ""
             matches = re.findall(r'class=.result__snippet.[^>]*>([^<]+)<', html)
             snippet = " ".join(matches[:15])
+            if not snippet:
+                record_unusable("html.duckduckgo.com", "answered with no results")
             return ("text", snippet) if snippet else ("empty", "")
         except Exception as e:
             log_err("DuckDuckGo phone scrape (number not logged)", e)
@@ -3849,6 +4000,11 @@ def module_business(target, job_id, dob="", ssn="", oln="", extra=None):
             lines.append(ddg_data["Abstract"])
             if ddg_data.get("AbstractURL"):
                 lines.append(f"Source: {ddg_data['AbstractURL']}")
+            lines.append("")
+        else:
+            record_unusable("api.duckduckgo.com", "answered with no summary")
+            lines.append("DuckDuckGo business summary: the service answered but had no summary for this name, so "
+                         "nothing usable came from it. The links above are search links to open by hand.")
             lines.append("")
     except Exception as e:
         source_unavailable(lines, "DuckDuckGo business summary", e)
@@ -4792,6 +4948,8 @@ def audit_event():
         target = str(data.get("target", ""))[:200]
         detail = (f"Job={job_id or 'unknown'} (no longer on server) | target as reported by the browser"
                   f" | Case={clean_case_no(data.get('case_no', '')) or 'none'} (as reported by the browser)")
+    if action in ("EXPORT_TXT", "PRINT_REPORT") and data.get("mode") in ("full", "findings"):
+        detail += " | Report=" + ("findings only" if data["mode"] == "findings" else "full")
     log_auth_event(session["username"], action, detail, _client_ip(),
                    name=session.get("name", ""), target=target)
     return jsonify({"success": True})
