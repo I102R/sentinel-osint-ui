@@ -2937,20 +2937,70 @@ def module_hit_and_run(target, job_id, dob="", ssn="", oln="", extra=None):
 
 # ── Pure-Python EXIF reader (works without the exiftool binary) ──────────────
 def _exif_gps_decimal(tags):
-    """Return (lat, lon) as signed decimal degrees from ExifRead GPS tags, or None."""
+    """Judge the GPS position in ExifRead tags. Returns (state, lat, lon):
+    "none"  - the file carries no GPS latitude/longitude tags at all
+    "blank" - the tags are there but hold no usable position (0,0, a zero denominator, a missing
+              hemisphere, or a value outside -90..90 / -180..180). Phones do this when a photo is shared.
+    "ok"    - a real position, as signed decimal degrees."""
+    if "GPS GPSLatitude" not in tags and "GPS GPSLongitude" not in tags:
+        return "none", None, None
     try:
-        def to_deg(tag):
-            d, m, sec = [float(v.num) / float(v.den) if v.den else 0.0 for v in tag.values[:3]]
-            return d + m / 60.0 + sec / 3600.0
-        lat = to_deg(tags["GPS GPSLatitude"])
-        lon = to_deg(tags["GPS GPSLongitude"])
-        if str(tags["GPS GPSLatitudeRef"]).strip().upper().startswith("S"):
-            lat = -lat
-        if str(tags["GPS GPSLongitudeRef"]).strip().upper().startswith("W"):
-            lon = -lon
-        return lat, lon
+        def to_deg(tag, limit):
+            parts = list(tag.values[:3])
+            if len(parts) != 3:
+                raise ValueError("incomplete")
+            deg = []
+            for v in parts:
+                if not v.den:                      # zero denominator: the value is not a number
+                    raise ValueError("zero denominator")
+                deg.append(float(v.num) / float(v.den))
+            d, m, sec = deg
+            if not (0 <= m < 60 and 0 <= sec < 60):
+                raise ValueError("minutes or seconds out of range")
+            out = d + m / 60.0 + sec / 3600.0
+            if out > limit:
+                raise ValueError("out of range")
+            return out
+        lat = to_deg(tags["GPS GPSLatitude"], 90.0)
+        lon = to_deg(tags["GPS GPSLongitude"], 180.0)
+        lat_ref = str(tags["GPS GPSLatitudeRef"]).strip().upper()[:1]
+        lon_ref = str(tags["GPS GPSLongitudeRef"]).strip().upper()[:1]
+        if lat_ref not in ("N", "S") or lon_ref not in ("E", "W"):
+            raise ValueError("hemisphere missing")
+        if lat == 0.0 and lon == 0.0:              # "null island": what a blanked location looks like
+            raise ValueError("0,0")
+        return "ok", (-lat if lat_ref == "S" else lat), (-lon if lon_ref == "W" else lon)
     except Exception:
-        return None
+        return "blank", None, None
+
+
+def _exif_gps_fix_time(tags):
+    """The GPS fix date and time stored in the file (UTC by the EXIF standard), or None."""
+    try:
+        ts = tags.get("GPS GPSTimeStamp")
+        ds = str(tags.get("GPS GPSDate", "")).strip()
+        hms = None
+        if ts is not None:
+            vals = list(ts.values[:3])
+            if len(vals) == 3 and all(v.den for v in vals):
+                h, m, sec = [float(v.num) / float(v.den) for v in vals]
+                if 0 <= h < 24 and 0 <= m < 60 and 0 <= sec < 61:
+                    hms = f"{int(h):02d}:{int(m):02d}:{int(sec):02d}"
+        date = None
+        if re.fullmatch(r"\d{4}[:\-]\d{2}[:\-]\d{2}", ds):
+            try:
+                date = datetime.strptime(ds.replace("-", ":"), "%Y:%m:%d").strftime("%Y-%m-%d")
+            except ValueError:
+                date = None                         # e.g. 0000:00:00
+        if date and hms:
+            return f"{date} {hms} UTC"
+        if date:
+            return f"{date} (time not recorded)"
+        if hms and hms != "00:00:00":
+            return f"{hms} UTC (date not recorded)"
+    except Exception:
+        pass
+    return None
 
 
 def read_exif_summary(img_bytes):
@@ -3012,12 +3062,19 @@ def read_exif_summary(img_bytes):
     out.append(f"{'Camera:':<15}{' '.join(x for x in (make, model) if x) or 'not recorded'}")
     sw, _ = val("Image Software")
     out.append(f"{'Software:':<15}{sw or 'not recorded'}")
-    gps = _exif_gps_decimal(tags)
-    if gps:
-        out.append(f"{'GPS:':<15}{gps[0]:.6f}, {gps[1]:.6f}")
-        out.append(f"{'Map:':<15}https://www.google.com/maps?q={gps[0]:.6f},{gps[1]:.6f}")
+    gps_state, glat, glon = _exif_gps_decimal(tags)
+    if gps_state == "ok":
+        out.append(f"{'GPS:':<15}{glat:.6f}, {glon:.6f}")
+        out.append(f"{'Map:':<15}https://www.google.com/maps?q={glat:.6f},{glon:.6f}")
+    elif gps_state == "blank":
+        out.append(f"{'GPS:':<15}no valid position in the file")
+        out.append("Location data was present but blanked. Phones often remove it when a photo is shared by text,")
+        out.append("email or an app. Get the original file by cable or from the phone's cloud backup.")
     else:
         out.append(f"{'GPS:':<15}not recorded")
+    fix = _exif_gps_fix_time(tags)
+    if fix:
+        out.append(f"{'GPS fix time:':<15}{fix}  (as stored in the file)")
     out.append("")
     out.append("Metadata can be edited or stripped. Treat as a lead and preserve the original file.")
     return "ok", out
