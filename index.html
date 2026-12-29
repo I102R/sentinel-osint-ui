@@ -1050,22 +1050,42 @@ function splitSubsections(text) {
   out.push(cur);
   return out;
 }
-function isManualLinkBlock(sub) {
-  if (!sub.title) return false;
+// Splits a subsection that is a manual link list. Returns null when it holds anything else (live results,
+// ordinary text after the links), so such a block is always printed whole. Otherwise returns the failure
+// notices ("[!] ... NOT a negative result", with their indented follow-up lines) that must stay in the report.
+function manualLinkParts(sub) {
+  if (!sub.title) return null;
   const body = sub.lines.slice(3);
-  const first = body.findIndex(l => /^\[[^\]]+\]\s*$/.test(l));
-  if (first < 0) return false;
-  const nextLine = body.slice(first + 1).find(l => l.trim() !== '');
-  if (!nextLine || !/^\s+https?:\/\//.test(nextLine)) return false;
-  return body.slice(first).every(l => l.trim() === '' || /^\[[^\]]+\]\s*$/.test(l) || /^\s/.test(l));
+  const labelRe = /^\[[^\]]+\]\s*$/;
+  const isEntry = i => labelRe.test(body[i]) && /^\s+https?:\/\//.test(body.slice(i + 1).find(l => l.trim() !== '') || '');
+  const first = body.findIndex((l, i) => isEntry(i));
+  if (first < 0) return null;
+  const isFailure = l => /^\[!\]/.test(l);
+  const kept = [];
+  let state = 'entry';
+  for (let i = first; i < body.length; i++) {
+    const l = body[i];
+    if (l.trim() === '') { if (state === 'fail') kept.push(l); continue; }
+    if (isEntry(i)) { state = 'entry'; continue; }
+    if (isFailure(l)) { state = 'fail'; kept.push(l); continue; }
+    if (/^\s/.test(l)) { if (state === 'fail') kept.push(l); continue; }
+    return null;   // ordinary text after the links: not a pure link list
+  }
+  return { failures: kept };
 }
-// Findings only: inside a section that has findings, drop the manual-link subsections and name them.
+// Findings only: inside a section that has findings or failures, drop the manual-link subsections, keep any
+// failure notices from them, and name what was dropped.
 function stripManualLinks(content) {
   const subs = splitSubsections(content);
-  const dropped = subs.filter(isManualLinkBlock).map(x => x.title);
-  if (!dropped.length) return { content, omitted: [] };
-  const kept = subs.filter(x => !isManualLinkBlock(x)).map(x => x.lines.join('\n')).join('\n').replace(/\n{3,}/g, '\n\n');
-  return { content: kept, omitted: dropped };
+  const omitted = [];
+  const out = subs.map(x => {
+    const p = manualLinkParts(x);
+    if (!p) return x.lines.join('\n');
+    omitted.push(x.title);
+    return p.failures.some(l => l.trim()) ? x.lines.slice(0, 3).concat(p.failures).join('\n') : '';
+  });
+  if (!omitted.length) return { content, omitted: [] };
+  return { content: out.filter(t => t !== '').join('\n').replace(/\n{3,}/g, '\n\n'), omitted };
 }
 
 // Everything the report shows, in one place, so the .txt file and the printed copy agree.
@@ -1076,8 +1096,9 @@ function buildReport(mode) {
     let content = allResults[id] != null ? allResults[id]
         : 'No result was reported for this module. This is NOT a negative result.';
     let omitted = [];
-    // A section "has findings" when it is LIVE DATA or PARTIAL. Links-only sections are listed by name instead.
-    if (mode === 'findings' && (meta.status === 'live' || meta.status === 'partial')) {
+    // LIVE DATA, PARTIAL and UNAVAILABLE sections keep their status, sources and failure text but not their
+    // manual-link subsections, which are named instead. Links-only sections are listed by name as a whole.
+    if (mode === 'findings' && (meta.status === 'live' || meta.status === 'partial' || meta.status === 'unavailable')) {
       const r = stripManualLinks(content); content = r.content; omitted = r.omitted;
     }
     return {
@@ -1102,12 +1123,12 @@ function buildReport(mode) {
 
 // "Findings only": header, source status and only the sections with live results or failures.
 // A section that returned only search links is listed by name, not printed.
-const FINDINGS_NOTE = 'Findings only. Sections that returned only search links, and the manual-link subsections inside sections that have findings, are listed by name and not printed. Use the full report for those links.';
+const FINDINGS_NOTE = 'Findings only. Sections that returned only search links, and the manual-link subsections inside sections that have findings or failures, are listed by name and not printed. Use the full report for those links.';
 function setReportMode(m) {
   document.getElementById('reportMode').value = m === 'findings' ? 'findings' : 'full';
   document.querySelectorAll('#reportSeg .seg-btn').forEach(b => b.classList.toggle('active', b.dataset.mode === reportMode()));
   document.getElementById('reportHint').textContent = reportMode() === 'findings'
-    ? 'Only live results and failures. Search-link sections and link lists are named, not printed.'
+    ? 'Only live results and failures. Search-link sections and manual-link lists are named, not printed.'
     : 'Everything, including every search link.';
 }
 function reportMode() {

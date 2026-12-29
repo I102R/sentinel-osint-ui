@@ -1852,7 +1852,10 @@ NM_REGULATOR_LINKS = [
 ]
 
 
-def nppes_lookup(lines, first, last, states):
+NPPES_LIMIT = 50   # the API allows up to 200; 50 keeps the report readable
+
+
+def nppes_lookup(lines, first, last, states, city=""):
     """Live provider lookup against the free CMS NPPES API (no key). One call per state. Anything that fails
     is said plainly; an empty answer is never presented as proof the provider does not exist."""
     lines.append("=" * 50)
@@ -1860,14 +1863,20 @@ def nppes_lookup(lines, first, last, states):
     lines.append("=" * 50)
     lines.append("")
     lines.append("Provider registry match, confirm identity. A match is a name match only.")
+    lines.append("The registry also returns similar first names.")
+    if city:
+        lines.append(f"City filter: {city} (the registry matches it against any address on the record, so a provider "
+                     "can appear with a practice in another city).")
     lines.append("")
     if not (first and last):
         lines.append("Not run: it needs both a first and a last name. Use the NPPES link below by hand.")
         lines.append("")
         return
     for st in states:
-        q = urllib.parse.urlencode({"version": "2.1", "first_name": first, "last_name": last,
-                                    "state": st, "limit": 10})
+        params = {"version": "2.1", "first_name": first, "last_name": last, "state": st, "limit": NPPES_LIMIT}
+        if city:
+            params["city"] = city
+        q = urllib.parse.urlencode(params)
         try:
             data = http_get_json("https://npiregistry.cms.hhs.gov/api/?" + q, timeout=12)
         except Exception as e:
@@ -1882,11 +1891,23 @@ def nppes_lookup(lines, first, last, states):
         results = data.get("results") or []
         if not results:
             record_unusable("npiregistry.cms.hhs.gov", f"no match returned in {st}")
-            lines.append(f"NPI Registry ({st}): no match returned for {first} {last}. This is not proof the person is not a")
-            lines.append("provider: the registry lists only enumerated providers and matches names exactly.")
+            where = f" in {city}, {st}" if city else f" in {st}"
+            lines.append(f"NPI Registry ({st}): no match returned for {first} {last}{where}. This is not proof the person is not a")
+            lines.append("provider: the registry lists only enumerated providers and matches names closely.")
+            if city:
+                lines.append("A provider may list a different city. Run the search again without the City field to check.")
             lines.append("")
             continue
         lines.append(f"NPI Registry ({st}): {len(results)} provider registry match(es), confirm identity")
+        if len(results) >= NPPES_LIMIT:
+            narrow = []
+            if not city:
+                narrow.append("a city")
+            if len(states) > 1:
+                narrow.append("a state")
+            tip = (f"Narrow the search by adding {' or '.join(narrow)}." if narrow
+                   else "The city and state are already used; check the practice addresses below to tell them apart.")
+            lines.append(f"Showing the first {NPPES_LIMIT}, more may exist. {tip}")
         lines.append("")
         for r in results:
             b = r.get("basic", {}) or {}
@@ -2078,7 +2099,7 @@ def module_public_records(target, job_id, dob="", ssn="", oln="", extra=None):
     if not state or state.upper() == "TX":
         emit_section(lines, "TEXAS - COURT AND PRISON RECORDS", TX_COURT_LINKS + [TDCJ_LINK], seen, note=TX_COURT_NOTE)
 
-    nppes_lookup(lines, first, last, [state.upper()] if state else ["NM", "TX"])
+    nppes_lookup(lines, first, last, [state.upper()] if state else ["NM", "TX"], city=city)
 
     licenses = [
         ("NM License Lookup",        "https://www.rld.nm.gov/licensing-and-regulation/"),
