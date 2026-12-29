@@ -5068,10 +5068,53 @@ def log_auth_event(username, action, detail, ip="unknown", name="", target=""):
     print(f"[AUTH] {action} | user={username} | {detail} | ip={ip} | time={entry['timestamp']}")
     append_audit_entry(entry)
 
+# Where the visitor's address comes from. Behind Render the app only ever sees Render's own internal
+# address (10.x) as the connection, so the real visitor has to come from the headers the proxy sets.
+# Order of trust:
+#   1. CF-Connecting-IP / True-Client-IP: written by the edge proxy itself, so a visitor cannot set them.
+#      (Override the list with TRUSTED_IP_HEADER, e.g. "CF-Connecting-IP", comma separated.)
+#   2. X-Forwarded-For read from the RIGHT, skipping internal addresses. Entries on the left are whatever
+#      the caller sent, so they are never used. The right-most public entry is the one the proxy appended.
+#   3. The connection address, as a last resort.
+_IP_HEADERS = [h.strip() for h in os.environ.get("TRUSTED_IP_HEADER", "CF-Connecting-IP,True-Client-IP").split(",") if h.strip()]
+_ip_diag_done = False
+
+
+def _public_ip_or_none(text):
+    """The address as a string if it is a valid public one, else None. Internal ranges (10.x, 172.16-31.x,
+    192.168.x, 127.x, link-local, carrier-grade NAT) are skipped because they are proxy hops, not visitors."""
+    try:
+        ip = ipaddress.ip_address(str(text).strip().strip("[]"))
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        return str(ip) if ip.is_global else None
+    except ValueError:
+        return None
+
+
 def _client_ip():
-    # ProxyFix has already resolved the real client address. Never trust the raw
-    # X-Forwarded-For header: the client can set it to anything.
+    for h in _IP_HEADERS:
+        ip = _public_ip_or_none(request.headers.get(h, ""))
+        if ip:
+            return ip
+    for part in reversed([p for p in request.headers.get("X-Forwarded-For", "").split(",") if p.strip()]):
+        ip = _public_ip_or_none(part)
+        if ip:
+            return ip
+    _ip_diagnostic_once()
     return request.remote_addr or "unknown"
+
+
+def _ip_diagnostic_once():
+    """If no public visitor address could be found, say so once in the server console, naming only which
+    headers were present. No addresses are printed."""
+    global _ip_diag_done
+    if _ip_diag_done:
+        return
+    _ip_diag_done = True
+    seen = [h for h in list(_IP_HEADERS) + ["X-Forwarded-For"] if request.headers.get(h)]
+    print(f"[IP][WARNING] No public client address found. Headers present: {seen or 'none'}. "
+          "Logging the connection address instead. Set TRUSTED_IP_HEADER if the proxy uses another header.")
 
 
 # Per-address throttle, so locking one username does not depend on the attacker

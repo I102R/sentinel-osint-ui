@@ -159,8 +159,8 @@ select.idf{cursor:pointer;}
   <div style="font-family:Share Tech Mono,monospace;font-size:16px;color:#00a896;letter-spacing:3px;text-align:center;">FIVE T // OSINT</div>
   <div style="font-family:Share Tech Mono,monospace;font-size:10px;color:#4a6070;letter-spacing:2px;text-align:center;">AUTHORIZED ACCESS ONLY</div>
   <input id="pwUsername" type="text" placeholder="USERNAME" style="width:100%;background:#060a0f;border:1px solid #1a2a3a;border-radius:4px;padding:12px 14px;color:#c8d8e8;font-family:Share Tech Mono,monospace;font-size:14px;outline:none;text-align:center;letter-spacing:2px;" onkeydown="if(event.key==='Enter')document.getElementById('pwInput').focus()"/>
-  <input id="pwInput" type="password" placeholder="PASSWORD" style="width:100%;background:#060a0f;border:1px solid #1a2a3a;border-radius:4px;padding:12px 14px;color:#c8d8e8;font-family:Share Tech Mono,monospace;font-size:14px;outline:none;text-align:center;letter-spacing:4px;" onkeydown="if(event.key==='Enter')checkPw()"/>
-  <button onclick="checkPw()" style="width:100%;padding:12px;background:#00a896;color:#060a0f;border:none;border-radius:4px;font-family:Share Tech Mono,monospace;font-size:13px;font-weight:bold;letter-spacing:2px;cursor:pointer;">AUTHENTICATE</button>
+  <input id="pwInput" type="password" placeholder="PASSWORD" style="width:100%;background:#060a0f;border:1px solid #1a2a3a;border-radius:4px;padding:12px 14px;color:#c8d8e8;font-family:Share Tech Mono,monospace;font-size:14px;outline:none;text-align:center;letter-spacing:4px;" onkeydown="if(event.key==='Enter'&&!event.repeat)checkPw()"/>
+  <button id="authBtn" onclick="checkPw()" style="width:100%;padding:12px;background:#00a896;color:#060a0f;border:none;border-radius:4px;font-family:Share Tech Mono,monospace;font-size:13px;font-weight:bold;letter-spacing:2px;cursor:pointer;">AUTHENTICATE</button>
   <div id="pwErr" style="font-family:Share Tech Mono,monospace;font-size:11px;color:#ff3b3b;letter-spacing:1px;display:none;">&#9888; ACCESS DENIED - INVALID CODE</div>
 </div>
 </div>
@@ -1583,9 +1583,18 @@ function showIdentifierRow() {
 let currentUser = null;
 let isAdmin = false;
 
+// One login request at a time. Without this, pressing Enter and clicking the button, holding Enter down, or
+// pressing it again while a sleeping server wakes up sent several logins, and the server recorded each as
+// its own LOGIN_SUCCESS.
+let loginBusy = false;
 async function checkPw() {
+  if (loginBusy) return;
   const username = document.getElementById('pwUsername').value.trim().toLowerCase();
   const password = document.getElementById('pwInput').value;
+  const btn = document.getElementById('authBtn');
+  loginBusy = true;
+  if (btn) { btn.disabled = true; btn.textContent = 'AUTHENTICATING...'; btn.style.opacity = '.6'; }
+  const wake = setTimeout(() => showPwErr('The server may be waking up. This can take up to a minute. Please wait.'), 6000);
 
   try {
     const res = await fetch(`${BACKEND}/api/auth/login`, {
@@ -1612,6 +1621,10 @@ async function checkPw() {
     }
   } catch(e) {
     showPwErr('⚠ Cannot reach the server. If it was idle it can take up to a minute to wake; try again shortly.');
+  } finally {
+    clearTimeout(wake);
+    loginBusy = false;
+    if (btn) { btn.disabled = false; btn.textContent = 'AUTHENTICATE'; btn.style.opacity = ''; }
   }
 }
 
@@ -1660,7 +1673,7 @@ async function showAuditLog() {
   win.document.write('<p style="color:#4a6070;font-size:11px;margin-bottom:16px" id="loadingMsg">Loading from server...</p>');
   win.document.write('<div id="auditWarn"></div>');
   win.document.write('<div class="filterbar"><input id="userFilter" placeholder="Filter by user..." onkeyup="filterAuditTable()"/><select id="actionFilter" onchange="filterAuditTable()"><option value="">All Actions</option><option value="LOGIN_SUCCESS">Logins</option><option value="LOGOUT">Logouts</option><option value="SEARCH">Searches</option><option value="LOGIN_FAILED">Failed Logins</option><option value="EXPORT_TXT">Exports (.txt)</option><option value="PRINT_REPORT">Prints / PDF</option><option value="PHOTO_UPLOAD">PHOTO_UPLOAD</option><option value="AI_ANALYSIS">AI analysis</option></select></div>');
-  win.document.write('<table id="auditTable"><thead><tr><th>TIMESTAMP (UTC)</th><th>USER</th><th>ACTION</th><th>DETAIL</th><th>TARGET</th><th>IP</th></tr></thead><tbody id="auditBody"></tbody></table>');
+  win.document.write('<table id="auditTable"><thead><tr><th>TIME (MOUNTAIN | UTC)</th><th>USER</th><th>ACTION</th><th>DETAIL</th><th>TARGET</th><th>IP</th></tr></thead><tbody id="auditBody"></tbody></table>');
   win.document.write('</body></html>');
   win.document.close();
 
@@ -1696,12 +1709,19 @@ async function showAuditLog() {
       );
       renderRows(filtered);
     };
+    // Mountain time first (MST or MDT as the date requires), then the UTC value as stored.
+    const mtFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Denver', dateStyle: 'medium', timeStyle: 'long' });
+    const stamp = (ts) => {
+      const d = new Date(ts);
+      if (!ts || isNaN(d.getTime())) return ts == null ? '' : String(ts);
+      return `${mtFmt.format(d).replace(/[\u202f\u00a0]/g, ' ')} | UTC ${d.toISOString().replace(/\.\d+Z$/, 'Z')}`;
+    };
     function renderRows(entries) {
       const cls = (action) => action.includes('SUCCESS') ? 'login' : action === 'LOGOUT' ? 'logout' : action === 'SEARCH' ? 'search' : ['EXPORT_TXT','PRINT_REPORT','AI_ANALYSIS','PHOTO_UPLOAD'].includes(action) ? 'report' : 'failed';
       const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c =>
         ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
       tbody.innerHTML = entries.map(e =>
-        `<tr><td>${esc(e.timestamp)}</td><td>${esc(e.name || e.username)}</td><td class="${cls(String(e.action || ''))}">${esc(e.action)}</td><td>${esc(e.detail)}</td><td>${esc(e.target)}</td><td>${esc(e.ip)}</td></tr>`
+        `<tr><td>${esc(stamp(e.timestamp))}</td><td>${esc(e.name || e.username)}</td><td class="${cls(String(e.action || ''))}">${esc(e.action)}</td><td>${esc(e.detail)}</td><td>${esc(e.target)}</td><td>${esc(e.ip)}</td></tr>`
       ).join('');
     }
     renderRows(data.entries);
