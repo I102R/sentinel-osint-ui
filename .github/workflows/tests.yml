@@ -1,0 +1,41 @@
+# Runs the FIVE T smoke tests on every push to main and on every pull request.
+# No secrets are used and the tests make no network calls. The only downloads are the
+# Python packages in requirements.txt. Results show on the repository's Actions tab.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python (the version in .python-version)
+        uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+
+      - name: Install requirements.txt
+        run: pip install -r requirements.txt
+
+      - name: Is a browser available for the findings-filter test?
+        run: |
+          if command -v google-chrome >/dev/null || command -v chromium >/dev/null; then
+            echo "Browser found: the findings-filter tests will run."
+          else
+            echo "No browser found: the findings-filter tests will show as SKIPPED."
+          fi
+
+      - name: Run the smoke tests
+        run: python -m unittest discover -s tests -v

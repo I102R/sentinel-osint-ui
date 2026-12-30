@@ -15,3 +15,13 @@ SUPABASE_URL and SUPABASE_SERVICE_KEY   audit log storage (optional, falls back 
 MODULE_DEADLINE_SECONDS  optional, default 140
 
 Check /api/health after deploy. It lists which server tools (whois, dig, exiftool, sherlock, holehe) are present.
+
+Running the tests
+The tests in the tests folder check the parts that must not break: failed lookups never reading as "nothing found", the Sherlock report, SSN masking, the findings-only report, photo EXIF and blanked GPS, the SAFER links, the visitor IP address, and the login limits. They use made-up names and data, make no network calls, and never touch the audit log.
+
+One-time setup: pip install -r requirements.txt
+Run them (from the project folder): python -m unittest discover -s tests -v
+
+The last line says OK when everything passed, or FAILED (failures=N) with the name of each test that broke. A line ending in "skipped" was not run and is not a pass; the reason is printed next to it. The findings-only report test runs the real code from index.html in a headless Chrome or Edge. If none is found it is skipped; set FIVET_BROWSER to the browser program's full path to run it.
+
+On GitHub the same tests run on every push to main and on every pull request (file .github/workflows/tests.yml). See the result on the repository page: the Actions tab lists every run, and a green check or red X appears next to each commit. A failed run also emails the person who pushed.
