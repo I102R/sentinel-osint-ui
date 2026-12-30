@@ -21,10 +21,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python (the version in .python-version)
+      # TEMPORARY, until Step 2 of the hardening round: GitHub's runner no longer carries Python 3.11.0,
+      # the exact version in .python-version, so this uses the latest 3.11.x instead. Step 2 updates
+      # .python-version to a 3.11.x that Render and GitHub both support, then switches this back to
+      # python-version-file so both run the same version.
+      - name: Set up Python (latest 3.11.x, temporary)
         uses: actions/setup-python@v5
         with:
-          python-version-file: .python-version
+          python-version: "3.11"
 
       - name: Install requirements.txt
         run: pip install -r requirements.txt
