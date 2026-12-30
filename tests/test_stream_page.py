@@ -60,6 +60,9 @@ class PageSource(unittest.TestCase):
         self.assertIn("/api/auth/logout", body)
         self.assertIn("sessionStorage.setItem('fivet_logout_notice'", body)
         self.assertIn("AbortController", body)
+        self.assertIn("JSON.stringify({ token: authToken })", body)               # the token is sent, so the server can revoke it
+        self.assertIn("if (!r.ok) notice = 'The server did not confirm the logout.';", body)
+        self.assertIn("catch(e) { notice = 'The server could not be reached.'; }", body)
         self.assertIn("removeItem('fivet_auth')", body)
         self.assertIn("clearHistory()", body)
         self.assertIn("sessionStorage.getItem('fivet_logout_notice')", SRC.split("window.addEventListener('load'")[1])
@@ -70,6 +73,7 @@ PAGE = """<!doctype html><meta charset="utf-8"><pre id="out"></pre><script>
 const BACKEND = 'http://backend.test';
 const SECRET = %(secret)s;
 const requested = [];          // every address the page asks for
+const esList = [];             // every stream the page opened
 const bodies = [];             // every request body
 let fetchScript = [];          // queued answers: {status, json}|{status, text}|{throw:true}
 let esScript = [];             // queued streams: {events:[{id,type,data}], error:bool}
@@ -84,7 +88,7 @@ window.fetch = async (url, init) => {
 };
 class FakeES {
   constructor(url) {
-    requested.push(String(url)); this.url = String(url); this.closed = false;
+    requested.push(String(url)); this.url = String(url); this.closed = false; esList.push(this);
     const s = esScript.shift() || { events: [], error: true };
     realSetTimeout(() => {
       for (const ev of s.events) { if (this.closed) return; this.onmessage && this.onmessage({ lastEventId: String(ev.id), data: JSON.stringify({ type: ev.type, data: ev.data || {} }) }); }
@@ -96,11 +100,11 @@ class FakeES {
 window.EventSource = FakeES;
 %(code)s
 async function scenario(name, fetches, streams, expectReject) {
-  fetchScript = fetches; esScript = streams; requested.length = 0; bodies.length = 0;
+  fetchScript = fetches; esScript = streams; requested.length = 0; bodies.length = 0; esList.length = 0;
   const got = []; let result = 'resolved', message = '';
   try { await streamJob('job_1', { getToken: () => SECRET, onEvent: e => got.push(e.type + ':' + ((e.data || {}).module || '')) }); }
   catch (e) { result = 'rejected'; message = e.message; }
-  return { name, result, message, got, requested: requested.slice(), bodies: bodies.slice() };
+  return { name, result, message, got, requested: requested.slice(), bodies: bodies.slice(), closed: esList.map(e => e.closed) };
 }
 (async () => {
   const T = (t) => ({ status: 200, json: { ticket: t, expires_in: 30 } });
@@ -113,6 +117,7 @@ async function scenario(name, fetches, streams, expectReject) {
   res.push(await scenario('old-server', [{ status: 404 }],
     [{ events: [{id:0,type:'done'}] }]));
   res.push(await scenario('login-refused', [{ status: 401, json: { error: 'Authentication required' } }], []));
+  res.push(await scenario('refused-no-body', [{ status: 401 }], []));
   res.push(await scenario('forbidden', [{ status: 403, json: { error: 'Forbidden' } }], []));
   res.push(await scenario('job-lost', [{ status: 404, json: { error: 'Job not found' } }], []));
   res.push(await scenario('never-connects', [T('T1'),T('T2'),T('T3'),T('T4'),T('T5'),T('T6'),T('T7')], []));
@@ -196,6 +201,16 @@ class StreamInBrowser(unittest.TestCase):
             self.assertEqual("rejected", r["result"], name)
             self.assertIn(text, r["message"], name)
             self.assertEqual(1, len(r["requested"]), name)
+
+    def test_a_refusal_with_no_message_still_never_puts_the_token_in_an_address(self):
+        r = self.res["refused-no-body"]
+        self.assertEqual("rejected", r["result"])
+        self.assertIn("HTTP 401", r["message"])
+        self.assertEqual(["http://backend.test/api/stream-ticket"], r["requested"])
+
+    def test_every_stream_is_closed_when_it_drops_and_when_the_run_is_done(self):
+        self.assertEqual([True, True], self.res["drop-and-resume"]["closed"])
+        self.assertEqual([True], self.res["normal"]["closed"])
 
     def test_repeated_failures_give_up_and_say_the_results_are_partial(self):
         r = self.res["never-connects"]

@@ -55,6 +55,9 @@ class LedgerStatus(FivetTestCase):
     def test_some_failed_is_partial(self):
         self.assertEqual("partial", self.status(("a", "ok"), ("b", "fail")))
 
+    def test_a_source_that_both_answered_and_failed_is_partial_not_live(self):
+        self.assertEqual("partial", self.status(("a", "ok"), ("a", "fail")))
+
     def test_timeout_with_output_is_partial(self):
         self.assertEqual("partial", self.status(("a", "partial")))
 

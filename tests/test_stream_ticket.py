@@ -104,6 +104,43 @@ class StreamTickets(FivetTestCase):
         self.client.post("/api/auth/logout", json={"token": self.alice})
         self.assertEqual(401, self.ticket(self.alice).status_code)
 
+    def test_a_revoked_session_is_refused_even_if_its_ticket_was_not_dropped(self):
+        t = self.ticket(self.alice).get_json()["ticket"]
+        main._revoke_session_id(main._session_id(self.alice), main.time.time() + 1000)   # revoked without the logout route
+        self.assertEqual(401, self.open_stream(JOB_A, t).status_code)
+
+    def test_logout_removes_that_sessions_unused_tickets(self):
+        self.ticket(self.alice)
+        self.ticket(self.alice)
+        mine = main._session_id(self.alice)
+        self.assertEqual(2, len([v for v in main._tickets.values() if v["sid"] == mine]))
+        self.client.post("/api/auth/logout", json={"token": self.alice})
+        self.assertEqual([], [v for v in main._tickets.values() if v["sid"] == mine])
+
+    def test_a_ticket_carries_the_role_of_the_user_not_more(self):
+        ta = self.ticket(self.alice).get_json()["ticket"]
+        tb = self.ticket(self.admin).get_json()["ticket"]
+        self.assertEqual("user", main._redeem_ticket(ta, JOB_A)["role"])
+        self.assertEqual("admin", main._redeem_ticket(tb, JOB_A)["role"])
+
+    def test_a_bad_ticket_does_not_fall_back_to_a_valid_old_style_token(self):
+        r = self.client.get(f"/api/stream/{JOB_A}?ticket=bogus&token={self.alice}")
+        self.assertEqual(401, r.status_code)
+
+    def test_only_so_many_tickets_can_be_open_at_once(self):
+        with mock.patch.object(main, "MAX_TICKETS", 2):
+            self.assertEqual(200, self.ticket(self.alice).status_code)
+            self.assertEqual(200, self.ticket(self.alice).status_code)
+            r = self.ticket(self.alice)
+        self.assertEqual(503, r.status_code)
+
+    def test_expired_tickets_are_removed_when_the_next_one_is_issued(self):
+        old = self.ticket(self.alice).get_json()["ticket"]
+        later = main.time.time() + main.STREAM_TICKET_SECONDS + 5
+        with mock.patch("main.time.time", return_value=later):
+            self.ticket(self.alice)
+        self.assertNotIn(old, main._tickets)
+
     def test_one_users_logout_does_not_touch_anothers_tickets(self):
         t = self.ticket(self.admin).get_json()["ticket"]
         self.client.post("/api/auth/logout", json={"token": self.alice})

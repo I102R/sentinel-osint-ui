@@ -166,6 +166,21 @@ class RestoreAfterRestart(FivetTestCase):
         self.assertEqual("eq.LOGOUT", params["action"])
         self.assertTrue(params["timestamp"].startswith("gte."))
 
+    def test_the_audit_query_looks_back_one_full_login_lifetime_plus_a_margin(self):
+        params = self.restore([]).call_args[1]["params"]
+        since = main.datetime.strptime(params["timestamp"][len("gte."):], "%Y-%m-%dT%H:%M:%SZ")
+        back = (main.datetime.utcnow() - since).total_seconds()
+        self.assertGreaterEqual(back, main.TOKEN_TTL_SECONDS)
+        self.assertLessEqual(back, main.TOKEN_TTL_SECONDS + 300)
+
+    def test_the_restore_runs_when_the_server_starts(self):
+        import ast
+        with open(main.__file__, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        top = [n.value.func.id for n in tree.body if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)
+               and isinstance(n.value.func, ast.Name)]
+        self.assertIn("_restore_revocations", top)
+
     def test_rows_without_a_fingerprint_or_with_bad_times_are_ignored(self):
         self.restore([{"timestamp": "not a time", "detail": "User logged out | session=" + "a" * 32},
                       {"timestamp": "2026-12-30T10:00:00Z", "detail": "User logged out"},

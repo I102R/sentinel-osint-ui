@@ -154,6 +154,14 @@ class SherlockReport(FivetTestCase):
         self.assertIn("[+] Discord: name is registered, no public profile page to open", text)
         self.assertNotIn("[+] Discord: https", text)
 
+    def test_a_site_list_whose_sites_lack_an_error_type_is_rejected(self):
+        self.assertFalse(main._sherlock_list_ok({f"S{i}": {"url": "https://x.test/{}"} for i in range(120)}))
+
+    def test_a_list_with_no_priority_site_is_unusable_and_not_negative(self):
+        text, _, _ = self.run_report(lists=([("live", {n: site() for n in OTHERS})], {}))
+        self.assertIn("FAILED: no usable site list", text)
+        self.assertIn(NOT_NEG, text)
+
     def test_unusable_site_list_is_rejected(self):
         self.assertFalse(main._sherlock_list_ok({}))
         self.assertFalse(main._sherlock_list_ok({"A": {"url": "x"}}))

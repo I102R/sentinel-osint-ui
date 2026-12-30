@@ -58,6 +58,23 @@ class LoginLimits(FivetTestCase):
         for i in range(main.LOGIN_MAX_ATTEMPTS - 1):
             self.assertEqual(401, self.login(pw="bad", ip=f"8.8.5.{i + 1}").status_code)
 
+    def test_user_names_are_not_case_sensitive(self):
+        self.assertEqual(200, self.login(user="ALICE").status_code)
+
+    def test_a_failed_login_is_audited_and_never_holds_the_password(self):
+        self.login(pw="a-wrong-secret-guess")
+        self.assertEqual(["LOGIN_FAILED"], self.actions())
+        self.assertNotIn("a-wrong-secret-guess", self.audit_text())
+
+    def test_after_a_lockout_ends_the_account_starts_again_from_zero(self):
+        for i in range(main.LOGIN_MAX_ATTEMPTS):
+            self.login(pw="bad", ip=f"8.8.4.{i + 1}")
+        later = main.time.time() + main.LOGIN_LOCKOUT_SECONDS + 5
+        with mock.patch("main.time.time", return_value=later):
+            for i in range(main.LOGIN_MAX_ATTEMPTS - 1):
+                self.assertEqual(401, self.login(pw="bad", ip=f"8.8.6.{i + 1}").status_code)   # not locked again at once
+            self.assertEqual(200, self.login(ip="8.8.8.203").status_code)
+
     def fill_address(self, ip, extra=None):
         for i in range(main.LOGIN_MAX_PER_IP):
             self.assertEqual(401, self.login(user=f"nobody{i}", pw="bad", ip=ip, extra=extra).status_code)

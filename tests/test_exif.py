@@ -66,6 +66,25 @@ class GpsRules(FivetTestCase):
         del g["lat_ref"]
         self.assert_blanked(self.read(g))
 
+    def test_a_hemisphere_that_is_not_n_s_e_or_w_is_blanked(self):
+        for key, bad in (("lat_ref", "X"), ("lon_ref", "Q"), ("lat_ref", "E")):
+            g = real_position()
+            g[key] = bad
+            self.assert_blanked(self.read(g))
+
+    def test_south_and_west_give_negative_coordinates_north_and_east_positive(self):
+        g = real_position()
+        g.update(lat_ref="S", lon_ref="E")
+        text = self.read(g)
+        self.assertIn("-35.083333, 106.650000", text)
+        g.update(lat_ref="N", lon_ref="W")
+        self.assertIn("35.083333, -106.650000", self.read(g))
+
+    def test_only_one_of_latitude_and_longitude_present_is_blanked_not_absent(self):
+        g = real_position()
+        del g["lon"], g["lon_ref"]
+        self.assert_blanked(self.read(g))
+
     def test_zero_latitude_with_real_longitude_is_still_a_position(self):
         g = real_position()
         g["lat"] = [(0, 1), (0, 1), (0, 1)]
@@ -162,6 +181,7 @@ class UploadEndpoint(FivetTestCase):
         self.assertEqual(400, self.post(None).status_code)
 
     def test_over_ten_megabytes_is_rejected(self):
+        self.assertEqual(10 * 1024 * 1024, main.UPLOAD_MAX_BYTES)
         big = build_jpeg() + b"\x00" * (main.UPLOAD_MAX_BYTES + 10)
         r = self.post(big)
         self.assertEqual(413, r.status_code)
@@ -174,6 +194,11 @@ class UploadEndpoint(FivetTestCase):
         self.assertEqual("HEIC", main.sniff_image_kind(b"\x00\x00\x00\x18ftypheic" + b"\x00" * 4))
         self.assertEqual("WEBP", main.sniff_image_kind(b"RIFF\x00\x00\x00\x00WEBP" + b"\x00" * 4))
         self.assertIsNone(main.sniff_image_kind(b"MZ\x90\x00 an exe"))
+        # a start that only looks like an image is not one
+        self.assertIsNone(main.sniff_image_kind(b"\x89PNG" + b"\x00" * 12))                    # PNG needs the whole signature
+        self.assertIsNone(main.sniff_image_kind(b"RIFF\x00\x00\x00\x00WAVE" + b"\x00" * 4))     # a RIFF that is not WEBP
+        self.assertIsNone(main.sniff_image_kind(b"\x00\x00\x00\x18ftypisom" + b"\x00" * 4))     # an MP4 video
+        self.assertIsNone(main.sniff_image_kind(b"\x00\x00\x00\x18XXXXheic" + b"\x00" * 4))     # the brand without ftyp
         self.assertIsNone(main.sniff_image_kind(b""))
 
 

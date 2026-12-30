@@ -138,10 +138,11 @@ class FindingsFilter(unittest.TestCase):
             {"kind": "strip", "text": FAILED_SECTION},
             {"kind": "strip", "text": "Plain finding text only.\nNo subsections here."},
             {"kind": "strip", "text": sub("MIXED BLOCK", ("A", "https://a.example.test")) + "\nAn ordinary sentence after the links.\n"},
+            {"kind": "strip", "text": "\n".join([BAR, "PLAIN BLOCK", BAR, "", "Only an ordinary sentence here, no links.", ""])},
         ]
         res = run_in_browser(strip_cases + report_cases)
-        cls.strip = res[:4]
-        cls.report = res[4:]
+        cls.strip = res[:5]
+        cls.report = res[5:]
 
     def test_live_section_drops_manual_links_and_names_them(self):
         r = self.strip[0]
@@ -169,6 +170,11 @@ class FindingsFilter(unittest.TestCase):
         self.assertEqual([], r["omitted"])
         self.assertIn("a.example.test", r["content"])
         self.assertIn("An ordinary sentence after the links.", r["content"])
+
+    def test_a_block_with_no_links_at_all_is_printed_whole_and_not_called_a_link_list(self):
+        r = self.strip[4]
+        self.assertEqual([], r["omitted"])
+        self.assertIn("Only an ordinary sentence here, no links.", r["content"])
 
     def test_report_strips_live_partial_and_unavailable_sections(self):
         for i, status in enumerate(("live", "partial", "unavailable")):
@@ -203,6 +209,68 @@ class FindingsFilter(unittest.TestCase):
         s = self.report[6]["sections"][0]
         self.assertEqual("UNAVAILABLE", s["status"])
         self.assertIn("NOT a negative result", s["content"])
+
+
+TEXT_PAGE = """<!doctype html><meta charset="utf-8"><pre id="out"></pre><script>
+var STATUS_LEGEND=[['LIVE DATA','x']]; var LEADS_NOTE='LEADS NOTE'; function finishedLine(i){return i;}
+%(code)s
+var reports=%(reports)s, res=[];
+try{ reports.forEach(function(r){res.push(reportAsText(r));}); }catch(e){res=[{error:String(e)}];}
+document.getElementById('out').textContent=JSON.stringify(res);
+</script>"""
+
+
+def text_report(mode):
+    def sec(name, status, content, omitted):
+        return {"id": name, "name": name, "status": status, "ranAt": None, "sources": "", "content": content,
+                "omitted": omitted}
+    return {"mode": mode, "caseNo": "", "target": "T", "type": "PERSON", "operator": "op", "startedLabel": "Started",
+            "started": "s", "generated": "g", "jobId": "j", "version": "v", "identifiers": [],
+            "sections": [sec("Live Sec", "LIVE DATA", "LIVE-FINDING-BODY", ["MANUAL LINKS A", "MANUAL LINKS B"]),
+                         sec("Links Sec", "LINKS ONLY", "SEARCH-LINK-BODY", [])]}
+
+
+@unittest.skipUnless(BROWSER, "no Chrome or Edge found, so the report-text test was skipped "
+                              "(set FIVET_BROWSER to a browser program to run it)")
+class ReportText(unittest.TestCase):
+    """The .txt report that is built from the findings-filter result."""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(INDEX, encoding="utf-8") as f:
+            src = f.read()
+        code = src[src.index("const FINDINGS_NOTE"):src.index("// Tell the server what was done with a finished run")]
+        page = TEXT_PAGE % {"code": code, "reports": json.dumps([text_report("findings"), text_report("full")]).replace("</", "<\\/")}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "page.html")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(page)
+            cmd = [BROWSER, "--headless=new", "--disable-gpu", "--no-sandbox", "--no-first-run", "--disable-extensions",
+                   "--user-data-dir=" + os.path.join(tmp, "profile"), "--dump-dom", "file:///" + path.replace("\\", "/")]
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=90).stdout
+        m = re.search(r'<pre id="out">(.*?)</pre>', out, re.S)
+        if not m:
+            raise AssertionError("the browser did not return a result")
+        res = json.loads(html.unescape(m.group(1)))
+        if res and isinstance(res[0], dict):
+            raise AssertionError("the page script failed: " + res[0]["error"])
+        cls.findings, cls.full = res
+
+    def test_findings_text_prints_findings_and_names_what_it_left_out(self):
+        t = self.findings
+        self.assertIn("LIVE-FINDING-BODY", t)
+        self.assertNotIn("SEARCH-LINK-BODY", t)                                   # a links-only section is not printed
+        self.assertIn("LINKS-ONLY SECTIONS (listed by name, not printed here)", t)
+        self.assertIn("Links Sec - LINKS ONLY", t)                                # ...but it is named
+        self.assertIn("Manual-link subsections not printed (use the full report): MANUAL LINKS A; MANUAL LINKS B", t)
+        self.assertIn("FINDINGS ONLY", t)
+
+    def test_full_text_prints_every_section_and_leaves_nothing_out(self):
+        t = self.full
+        self.assertIn("LIVE-FINDING-BODY", t)
+        self.assertIn("SEARCH-LINK-BODY", t)
+        self.assertNotIn("LINKS-ONLY SECTIONS", t)
+        self.assertNotIn("FINDINGS ONLY", t)
 
 
 if __name__ == "__main__":
