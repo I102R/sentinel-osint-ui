@@ -21,14 +21,11 @@ jobs:
         with:
           persist-credentials: false
 
-      # TEMPORARY, until Step 2 of the hardening round: GitHub's runner no longer carries Python 3.11.0,
-      # the exact version in .python-version, so this uses the latest 3.11.x instead. Step 2 updates
-      # .python-version to a 3.11.x that Render and GitHub both support, then switches this back to
-      # python-version-file so both run the same version.
-      - name: Set up Python (latest 3.11.x, temporary)
+      # Reads .python-version, the same file Render reads, so both run the same Python.
+      - name: Set up Python (the version in .python-version)
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version-file: .python-version
 
       - name: Install requirements.txt
         run: pip install -r requirements.txt
@@ -43,3 +40,29 @@ jobs:
 
       - name: Run the smoke tests
         run: python -m unittest discover -s tests -v
+
+      # Starts the app the way Render does (same command, same gunicorn.conf.py) and checks that it answers.
+      # Dummy secret, localhost only, no outside network.
+      - name: Start the app with gunicorn and check it answers
+        env:
+          SECRET_KEY: ci-dummy-secret-not-real
+          ALLOWED_ORIGINS: https://allowed.example.test
+        run: |
+          gunicorn main:app --workers 1 --worker-class gthread --threads 8 --timeout 180 --bind 127.0.0.1:8123 > gunicorn.log 2>&1 &
+          PID=$!
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8123/api/health > health.json 2>/dev/null; then ok=1; break; fi
+            sleep 1
+          done
+          if [ "$ok" != 1 ]; then echo "The app did not start:"; cat gunicorn.log; kill $PID 2>/dev/null; exit 1; fi
+          echo "Health page answered:"; cat health.json; echo
+          fail=0
+          allowed=$(curl -sS -i -X OPTIONS http://127.0.0.1:8123/api/auth/login -H "Origin: https://allowed.example.test" -H "Access-Control-Request-Method: POST")
+          other=$(curl -sS -i -X OPTIONS http://127.0.0.1:8123/api/auth/login -H "Origin: https://other.example.test" -H "Access-Control-Request-Method: POST")
+          echo "$allowed" | grep -qi "^access-control-allow-origin: https://allowed.example.test" && echo "OK: the allowed origin is accepted" || { echo "FAIL: the allowed origin was not accepted"; fail=1; }
+          echo "$other" | grep -qi "^access-control-allow-origin:" && { echo "FAIL: another origin was accepted"; fail=1; } || echo "OK: another origin is not accepted"
+          code=$(curl -sS -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:8123/api/auth/login -H "Content-Type: application/json" -d '{"username":"nobody","password":"wrong"}')
+          [ "$code" = "401" ] && echo "OK: a wrong login is refused (401)" || { echo "FAIL: wrong login gave $code"; fail=1; }
+          kill $PID 2>/dev/null
+          exit $fail
