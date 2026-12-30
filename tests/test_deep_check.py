@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 from contextlib import redirect_stdout
 from unittest import mock
 
@@ -337,6 +338,47 @@ class KeyChecks(DeepCheckBase):
             self.assertNotIn(key[:10], everything, var)
         self.assertIn("[key]", json.dumps(data))
         self.assertEqual("STATUS CHECK FAILED", self.row(data, "Shodan key check")["result"])
+
+
+class ShapesAndKeysMore(DeepCheckBase):
+    """Gaps found by the break-it-on-purpose check."""
+
+    def result_for(self, name, override):
+        return self.row(self.run_check(good_router(override)), name)
+
+    def test_rdap_and_nhtsa_need_the_right_shape_not_just_a_200(self):
+        self.assertEqual("FAILED", self.result_for("RDAP (rdap.org)", {"rdap.org": FakeResponse({"errorCode": 404})})["result"])
+        self.assertEqual("FAILED", self.result_for("NHTSA VIN decode", {"nhtsa.dot.gov": FakeResponse({"Results": []})})["result"])
+
+    def test_a_200_that_is_not_a_plan_or_quota_record_is_not_a_valid_key(self):
+        self.set_keys(SHODAN_API_KEY=1, VT_API_KEY=1)
+        data = self.run_check(good_router({"shodan.io": FakeResponse({"unexpected": 1}),
+                                           "virustotal.com": FakeResponse({"unexpected": 1})}))
+        self.assertEqual("STATUS CHECK FAILED", self.row(data, "Shodan key check")["result"])
+        self.assertEqual("STATUS CHECK FAILED", self.row(data, "VirusTotal key check")["result"])
+
+    def test_a_403_is_a_rejected_key_too(self):
+        self.set_keys(SHODAN_API_KEY=1, VT_API_KEY=1)
+        data = self.run_check(good_router({"shodan.io": http_error(403, "no"), "virustotal.com": http_error(403, "no")}))
+        self.assertEqual("KEY REJECTED", self.row(data, "Shodan key check")["result"])
+        self.assertEqual("KEY REJECTED", self.row(data, "VirusTotal key check")["result"])
+
+    def test_a_key_with_special_characters_is_scrubbed_in_its_address_form_too(self):
+        key = "FAKE/KEY+with&odd=chars"
+        os.environ["SHODAN_API_KEY"] = key
+        echo = lambda url, n, timeout: (_ for _ in ()).throw(urllib.error.URLError("cannot reach " + url))
+        data = self.run_check(good_router({"shodan.io": echo}))
+        blob = json.dumps(data) + self.audit_text()
+        self.assertNotIn(key, blob)
+        self.assertNotIn(urllib.parse.quote(key, safe=""), blob)
+        self.assertIn("[key]", blob)
+
+    def test_the_npi_request_carries_exactly_the_fixed_parameters_and_no_name(self):
+        self.run_check()
+        npi = [r for r in self.requests if "npiregistry" in r["url"]]
+        self.assertEqual(1, len(npi))
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(npi[0]["url"]).query)
+        self.assertEqual({"version": ["2.1"], "taxonomy_description": ["Hospital"], "state": ["NM"], "limit": ["1"]}, q)
 
 
 class ToolsAndOthers(DeepCheckBase):

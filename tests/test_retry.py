@@ -275,6 +275,18 @@ class WhichLookupsMayRetry(unittest.TestCase):
             self.assertTrue(mine, fn)
             self.assertFalse(any(c[2] for c in mine), fn)
 
+    def test_every_call_inside_the_plain_lookups_retries_not_just_one_of_them(self):
+        for fn in ("doh_query", "rdap_lookup", "geoip_lookup", "nhtsa_decode_vin", "nppes_lookup"):
+            mine = [c for c in self.calls if c[0] == fn]
+            self.assertTrue(mine, fn)
+            for c in mine:
+                self.assertTrue(c[2], f"{fn}: {c[3][:70]} does not retry")
+
+    def test_a_negative_retry_after_is_ignored(self):
+        self.assertIsNone(main._parse_retry_after("-3"))
+        self.assertEqual(0.0, main._parse_retry_after("0"))
+        self.assertEqual(3.0, main._parse_retry_after("3"))
+
     def test_posts_and_the_photo_download_never_retry(self):
         for fn, name, on, text in self.calls:
             if name in ("http_post", "fetch_public_bytes"):
