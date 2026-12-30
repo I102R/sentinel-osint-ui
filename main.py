@@ -10,7 +10,7 @@ import subprocess, threading, json, os, time, queue, socket, re
 import ipaddress, unicodedata, importlib.util
 import urllib.request, urllib.parse, urllib.error
 import tempfile, shutil, random
-from datetime import datetime
+from datetime import datetime, timezone
 
 app = Flask(__name__)
 app.config['PROPAGATE_EXCEPTIONS'] = True
@@ -4864,16 +4864,57 @@ def _b64u_decode(s):
 def make_token(username, role, name, issued_at=None):
     if issued_at is None:
         issued_at = int(time.time())
-    payload = {"u": username, "r": role, "n": name, "iat": issued_at}
+    # "j" is a random id so that two logins in the same second still get different tokens, and logging
+    # one out cannot log the other out.
+    payload = {"u": username, "r": role, "n": name, "iat": issued_at, "j": secrets.token_hex(8)}
     payload_b64 = _b64u_encode(json.dumps(payload, separators=(",", ":")).encode())
     sig = hmac.new(_SECRET_KEY_BYTES, payload_b64.encode(), hashlib.sha256).digest()
     return payload_b64 + "." + _b64u_encode(sig)
+
+
+# ── Session revocation (logout) ──────────────────────────────────────────────
+# A token is a signed statement that stays valid until it expires. Logout adds the token's fingerprint to
+# this list so that it is refused from then on. The list is kept in memory and rebuilt at startup from the
+# LOGOUT entries in the audit log (see _restore_revocations), so a restart does not bring revoked tokens back.
+_revoked = {}                      # fingerprint -> time (epoch seconds) after which the token has expired anyway
+_revoked_lock = threading.Lock()
+_revocation_state = {"restored": "not run yet"}   # shown on /api/health; holds no token data
+
+
+def _session_id(token):
+    """A short fingerprint of a token (SHA-256, first 32 hex characters). It cannot be turned back into the
+    token, so it is safe to write in the audit log."""
+    return hashlib.sha256(str(token).encode()).hexdigest()[:32]
+
+
+def _revoke_session_id(sid, until):
+    now = time.time()
+    with _revoked_lock:
+        for k in [k for k, v in _revoked.items() if v <= now]:
+            del _revoked[k]
+        if until > now:
+            _revoked[sid] = until
+
+
+def _is_revoked(token):
+    sid = _session_id(token)
+    now = time.time()
+    with _revoked_lock:
+        until = _revoked.get(sid)
+        if until is None:
+            return False
+        if until <= now:
+            _revoked.pop(sid, None)
+            return False
+        return True
 
 
 def verify_session_token(token):
     """Return a session dict {username, role, name, created} for a valid,
     unexpired, correctly-signed token; otherwise None."""
     if not token or "." not in token:
+        return None
+    if _is_revoked(token):
         return None
     payload_b64, _, sig_b64 = token.partition(".")
     try:
@@ -5068,6 +5109,41 @@ def log_auth_event(username, action, detail, ip="unknown", name="", target=""):
     print(f"[AUTH] {action} | user={username} | {detail} | ip={ip} | time={entry['timestamp']}")
     append_audit_entry(entry)
 
+def _parse_audit_time(value):
+    """Epoch seconds for an audit timestamp such as 2026-12-30T15:26:48.445706Z, or None."""
+    try:
+        t = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            return t.replace(tzinfo=timezone.utc).timestamp()
+        return t.timestamp()
+    except Exception:
+        return None
+
+
+def _restore_revocations():
+    """Rebuild the list of logged-out tokens after a restart, from the LOGOUT entries of the last token
+    lifetime in the Supabase audit log. Without Supabase nothing survives a restart, and /api/health says so."""
+    if not SUPABASE_ENABLED:
+        _revocation_state["restored"] = "not available (no Supabase): logouts are forgotten when the server restarts"
+        return
+    since = time.time() - TOKEN_TTL_SECONDS - 120
+    try:
+        iso = datetime.utcfromtimestamp(since).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rows = _supabase_request("GET", "audit_log", params={
+            "action": "eq.LOGOUT", "timestamp": f"gte.{iso}", "select": "timestamp,detail", "limit": "5000"})
+        n = 0
+        for r in rows or []:
+            m = re.search(r"session=([0-9a-f]{32})", str(r.get("detail", "")))
+            ts = _parse_audit_time(r.get("timestamp"))
+            if m and ts:
+                _revoke_session_id(m.group(1), ts + TOKEN_TTL_SECONDS + 60)
+                n += 1
+        _revocation_state["restored"] = f"restored from the audit log ({n} logout(s) in the last {TOKEN_TTL_SECONDS // 3600} h)"
+    except Exception as e:
+        _revocation_state["restored"] = "FAILED: " + _audit_err_text(e) + ". Logouts before this restart are not enforced."
+        print("[AUTH][WARNING] Could not restore logged-out sessions from the audit log: " + _revocation_state["restored"])
+
+
 # Where the visitor's address comes from. Behind Render the app only ever sees Render's own internal
 # address (10.x) as the connection, so the real visitor has to come from the headers the proxy sets.
 # Order of trust:
@@ -5189,11 +5265,16 @@ def verify_token():
 @app.route("/api/auth/logout", methods=["POST"])
 def logout():
     data = request.get_json(silent=True) or {}
-    session = verify_session_token(str(data.get("token", "")))
+    token = str(data.get("token", ""))
+    session = verify_session_token(token)
     if session:
-        log_auth_event(session["username"], "LOGOUT", "User logged out",
+        # End the session for real: refuse this token from now on, and any stream ticket it asked for.
+        sid = _session_id(token)
+        _revoke_session_id(sid, session["created"] + TOKEN_TTL_SECONDS + 60)
+        _drop_tickets_for(sid)
+        log_auth_event(session["username"], "LOGOUT", f"User logged out | session={sid}",
                        _client_ip(), name=session.get("name", ""))
-    return jsonify({"success": True})
+    return jsonify({"success": True, "revoked": bool(session)})
 
 
 @app.route("/api/auth/audit", methods=["POST"])
@@ -5412,11 +5493,81 @@ def investigate():
                     "app_commit": APP_COMMIT, "sherlock_version": SHERLOCK_VERSION})
 
 
+# ── Results-stream tickets ───────────────────────────────────────────────────
+# The browser's EventSource cannot send headers, so the login token used to travel in the stream address.
+# Now the page asks for a ticket (token in the request body, like every other call) and opens the stream
+# with that. A ticket works once, for one job and one user, and only for STREAM_TICKET_SECONDS.
+STREAM_TICKET_SECONDS = int(os.environ.get("STREAM_TICKET_SECONDS", 30))
+_tickets = {}                      # ticket -> {"job", "user", "sid", "expires"}
+_tickets_lock = threading.Lock()
+MAX_TICKETS = 2000
+
+
+def _issue_ticket(job_id, username, sid):
+    now = time.time()
+    with _tickets_lock:
+        for k in [k for k, v in _tickets.items() if v["expires"] <= now]:
+            del _tickets[k]
+        if len(_tickets) >= MAX_TICKETS:
+            return None
+        ticket = secrets.token_urlsafe(24)
+        _tickets[ticket] = {"job": job_id, "user": username, "sid": sid, "expires": now + STREAM_TICKET_SECONDS}
+        return ticket
+
+
+def _drop_tickets_for(sid):
+    with _tickets_lock:
+        for k in [k for k, v in _tickets.items() if v["sid"] == sid]:
+            del _tickets[k]
+
+
+def _redeem_ticket(ticket, job_id):
+    """The session the ticket was issued for, or None. The ticket is used up by the first attempt, whether
+    that attempt is accepted or not."""
+    with _tickets_lock:
+        rec = _tickets.pop(str(ticket), None)
+    if not rec or rec["expires"] <= time.time() or rec["job"] != job_id:
+        return None
+    with _revoked_lock:
+        if rec["sid"] in _revoked:
+            return None
+    user = get_users().get(rec["user"])
+    if not user:
+        return None
+    return {"username": rec["user"], "role": user["role"], "name": user["name"]}
+
+
+@app.route("/api/stream-ticket", methods=["POST"])
+def stream_ticket():
+    data = request.get_json(silent=True) or {}
+    token = str(data.get("token", ""))
+    session = verify_session_token(token)
+    if not session:
+        return jsonify({"error": "Authentication required"}), 401
+    job_id = str(data.get("job_id", ""))[:80]
+    job = jobs.get(job_id)
+    if not job:
+        return jsonify({"error": "Job not found"}), 404
+    if job.get("owner") and job["owner"] != session["username"] and session.get("role") != "admin":
+        return jsonify({"error": "Forbidden"}), 403
+    ticket = _issue_ticket(job_id, session["username"], _session_id(token))
+    if not ticket:
+        return jsonify({"error": "Too many open stream requests. Try again in a moment."}), 503
+    return jsonify({"ticket": ticket, "expires_in": STREAM_TICKET_SECONDS})
+
+
 @app.route("/api/stream/<job_id>")
 def stream(job_id):
-    # EventSource cannot set headers, so the token travels as a query parameter.
-    # It is REQUIRED, and must belong to the job's owner (or an admin).
-    session = verify_session_token(request.args.get("token", ""))
+    # Opened with a one-time ticket (?ticket=). The old ?token= form is still accepted for now so a page
+    # opened before this update keeps working; each use is noted in the server console (user name only, never
+    # the token) so we can see when nobody uses it any more and remove it.
+    ticket = request.args.get("ticket", "")
+    if ticket:
+        session = _redeem_ticket(ticket, job_id)
+    else:
+        session = verify_session_token(request.args.get("token", ""))
+        if session:
+            print(f"[AUTH][NOTICE] results stream opened with the old ?token= address by user={session['username']}")
     if not session:
         return jsonify({"error": "Authentication required"}), 401
     job = jobs.get(job_id)
@@ -5465,9 +5616,13 @@ def health():
         "version": {"commit": APP_COMMIT, "sherlock": SHERLOCK_VERSION},
         "tools": tools,
         "audit_backend": "supabase" if SUPABASE_ENABLED else "local_file (not persistent across deploys)",
+        "session_revocation": _revocation_state["restored"],
         # True when any audit entry since the last restart could not be saved to Supabase.
         "audit_degraded": bool(_audit_health["write_fallbacks"] or _audit_health["last_read_error"])
     })
+
+
+_restore_revocations()
 
 
 @app.route("/")

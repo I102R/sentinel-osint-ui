@@ -13,8 +13,11 @@ USER_<name>           password:role:Display Name  (role is admin or user, colons
 ALLOWED_ORIGINS       dashboard address(es), comma separated
 SUPABASE_URL and SUPABASE_SERVICE_KEY   audit log storage (optional, falls back to a local file that does not survive deploys)
 MODULE_DEADLINE_SECONDS  optional, default 140
+TOKEN_TTL_SECONDS      optional, how long a login lasts, default 43200 (12 hours). Logout ends a login at once.
+STREAM_TICKET_SECONDS  optional, how long a one-time results-stream ticket can be used to open the stream, default 30
 
 Check /api/health after deploy. It lists which server tools (whois, dig, exiftool, sherlock, holehe) are present.
+It also shows session_revocation: whether logouts survive a server restart. "restored from the audit log" means they do (needs Supabase); "not available" or "FAILED" means a logged-out login stays valid after a restart until it expires.
 
 Running the tests
 The tests in the tests folder check the parts that must not break: failed lookups never reading as "nothing found", the Sherlock report, SSN masking, the findings-only report, photo EXIF and blanked GPS, the SAFER links, the visitor IP address, and the login limits. They use made-up names and data, make no network calls, and never touch the audit log.

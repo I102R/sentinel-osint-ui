@@ -26,6 +26,7 @@ os.environ["SECRET_KEY"] = "test-only-secret-key-not-real"
 os.environ["ALLOWED_ORIGINS"] = "http://localhost"
 os.environ["USER_ALICE"] = "alice-test-password:user:Alice Tester"
 os.environ["USER_ADMINA"] = "admin-test-password:admin:Admin Tester"
+os.environ["USER_BOB"] = "bob-test-password:user:Bob Tester"
 
 import main  # noqa: E402  (must come after the settings above)
 
