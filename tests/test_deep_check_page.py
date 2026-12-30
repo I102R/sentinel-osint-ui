@@ -43,7 +43,7 @@ const ROWS = [
   { group:'live', name:'DuckDuckGo HTML search', query:'"iana example domains"', result:'BLOCKED', ms:900, note:%(evil)s },
   { group:'key', name:'Shodan key check', query:'', result:'KEY VALID', ms:200, note:'plan: dev' },
   { group:'key', name:'IPQS key check', query:'', result:'NO KEY SET', ms:null, note:'' },
-  { group:'tool', name:'nmap', query:'', result:'NOT INSTALLED', ms:null, note:'installed check only, no lookup made' }
+  { group:'tool', name:'Holehe', query:'', result:'NOT INSTALLED', ms:null, note:'installed check only, no lookup made' }
 ];
 const OKDATA = { success:true, ran_at:'2026-12-30T20:00:00Z', total_ms:11000, summary:'1 of 3 live sources answered', results:ROWS, next_allowed_in:600 };
 

@@ -9,7 +9,7 @@ Python version: the .python-version file holds it (currently 3.11.18). Render re
 
 Environment variables:
 SECRET_KEY            long random string, required
-USER_<name>           password:role:Display Name  (role is admin or user, colons allowed in the password)
+USER_<name>           password:role:Display Name  (role is admin or user, colons allowed in the password). The password part may be plain text or a hash, see Password hashes below.
 ALLOWED_ORIGINS       dashboard address(es), comma separated
 SUPABASE_URL and SUPABASE_SERVICE_KEY   audit log storage (optional, falls back to a local file that does not survive deploys)
 MODULE_DEADLINE_SECONDS  optional, default 140
@@ -22,6 +22,15 @@ DEEP_CHECK_WHOISXML_BALANCE  optional, set to 1 to let the deep check call Whois
 
 Check /api/health after deploy. It lists which server tools (whois, dig, exiftool, sherlock, holehe) are present.
 It also shows session_revocation: whether logouts survive a server restart. "restored from the audit log" means they do (needs Supabase); "not available" or "FAILED" means a logged-out login stays valid after a restart until it expires.
+
+Password hashes (USER_ settings)
+A hash is a one-way scramble of a password. The server keeps the scramble, not the password, and compares what a person types against it at login. Nobody who can see the Render settings can read the password back from it.
+Both forms work at once, per user, so you can switch one person at a time and nobody is locked out: a value that is plain text is checked as before, a value that is a scrypt hash is checked as a hash. A value that starts like a hash but is damaged is "unreadable": that user cannot log in, and it is never read as plain text.
+Making a hash: on your own computer, in a terminal in the project folder, run   python make_hash.py   (no arguments, so nothing lands in your command history). Paste the current USER_ value at the hidden prompt, or press Enter to type a new password. The finished value (hash:role:Display Name) goes to the clipboard; the script never prints the password or the hash and writes no file. Paste it into the USER_<name> setting in Render, save, wait for the deploy, test that person's login in a private window while another tab stays logged in, then press Enter in the terminal to clear the clipboard. A login already open stays valid when its setting changes.
+If a hash goes wrong: edit the same USER_ setting in Render and put the plain password:role:Display Name back. Keep one admin on plain text until every other user is confirmed. A locked account unlocks by itself.
+Cost: Werkzeug's standard scrypt setting, N=32768, r=8, p=1. A check uses about 32 MiB and takes about 80 ms on a desktop; on Render's free plan (very little CPU) expect roughly 0.4 to 1 s, an estimate, not a measurement. At most 2 checks run at once (about 64 MiB at most); a third waits, and after 15 s the login answers "busy" (503) without counting as a failed attempt.
+/api/health shows user_passwords: counts of hashed, plain_text and unreadable, never a name or value. The deep check has a matching "User passwords" row (counts only, no login is tried).
+Port Scan does not use the nmap program (it makes plain connection checks), so nmap is no longer listed in the deep check.
 
 Retries
 Lookups of free, read-only services (DNS-over-HTTPS, RDAP, ipwho.is, ipapi.co, NHTSA, the NPI registry, DuckDuckGo instant answer, XposedOrNot, the Sherlock site list) are tried once more after a short wait when the service answers 429 or a 5xx error, or times out. They are never retried when the job is close to its time limit. Keyed services (IPQS, Numverify, Shodan, VirusTotal, WhoisXML), the DuckDuckGo phone search, the photo download and the command-line tools are never retried. When a result came from a second attempt, the card says so; the status labels do not change.

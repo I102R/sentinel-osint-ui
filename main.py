@@ -10,6 +10,7 @@ import subprocess, threading, json, os, time, queue, socket, re
 import ipaddress, unicodedata, importlib.util
 import urllib.request, urllib.parse, urllib.error
 import tempfile, shutil, random
+import passwords
 from datetime import datetime, timezone
 
 app = Flask(__name__)
@@ -5041,7 +5042,9 @@ def get_users():
                 users[username] = {
                     'password': parts[0],
                     'role': parts[1],
-                    'name': parts[2]
+                    'name': parts[2],
+                    # plain (old way), hashed (scrypt), or unreadable (looks like a hash but is damaged)
+                    'kind': passwords.classify(parts[0]),
                 }
     return users
 
@@ -5326,9 +5329,18 @@ def login():
 
     users = get_users()
     user = users.get(username)
-    # Constant-time comparison, and the same work whether or not the user exists.
-    expected = (user["password"] if user else "no-such-user-placeholder").encode()
-    password_ok = hmac.compare_digest(password.encode(), expected)
+    # A value on a hash is checked with the hash; a plain value (still accepted until switched) in constant
+    # time. A damaged hash never matches and is never read as plain text.
+    password_ok = False
+    try:
+        if user and user["kind"] == passwords.HASHED:
+            password_ok = passwords.check_hashed(password, user["password"])
+        elif user and user["kind"] == passwords.PLAIN:
+            password_ok = hmac.compare_digest(password.encode(), user["password"].encode())
+        if not password_ok and not (user and user["kind"] == passwords.HASHED):
+            passwords.burn_equal_time()    # a wrong login takes as long for an unknown or plain-text user
+    except passwords.Busy:
+        return jsonify({"success": False, "error": "The server is busy. Try again in a moment."}), 503
     if user and password_ok:
         _clear_login_attempts(username)
         token = make_token(username, user["role"], user["name"])
@@ -5567,12 +5579,17 @@ def _deep_check_plan():
         else:
             plan.append(dict(group="key", name=name, query="", result="NOT TESTED",
                              note="a key is set, but its status was not checked: " + why_not.get(var, "")))
-    for name, program, package in (("dig", "dig", ""), ("whois", "whois", ""), ("nmap", "nmap", ""),
+    for name, program, package in (("dig", "dig", ""), ("whois", "whois", ""),
                                    ("ExifTool", "exiftool", ""), ("Sherlock", "sherlock", "sherlock-project"),
                                    ("Holehe", "holehe", "holehe"), ("Maigret", "maigret", "maigret")):
         present = _tool_present(program, package)
         plan.append(dict(group="tool", name=name, query="", result="INSTALLED" if present else "NOT INSTALLED",
                          note="installed check only, no lookup made"))
+    pw = passwords.counts(get_users())
+    plan.append(dict(group="other", name="User passwords", query="", result="NOT TESTED",
+                     note=(f"{pw['hashed']} on a hash, {pw['plain_text']} still plain text"
+                           + (f", {pw['unreadable']} unreadable (cannot log in)" if pw["unreadable"] else "")
+                           + "; counts only, read from the settings, no login tried")))
     with _audit_health_lock:
         fallbacks = _audit_health["write_fallbacks"]
     plan.append(dict(group="other", name="Supabase audit log", query="", result="NOT TESTED",
@@ -6017,6 +6034,8 @@ def health():
         "tools": tools,
         "audit_backend": "supabase" if SUPABASE_ENABLED else "local_file (not persistent across deploys)",
         "session_revocation": _revocation_state["restored"],
+        # How the USER_ passwords are stored: counts only, never a name or a value.
+        "user_passwords": passwords.counts(get_users()),
         # True when any audit entry since the last restart could not be saved to Supabase.
         "audit_degraded": bool(_audit_health["write_fallbacks"] or _audit_health["last_read_error"])
     })

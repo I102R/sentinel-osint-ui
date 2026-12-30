@@ -345,9 +345,9 @@ class ToolsAndOthers(DeepCheckBase):
         by = {r["name"]: r for r in data["results"] if r["group"] == "tool"}
         self.assertEqual("INSTALLED", by["dig"]["result"])
         self.assertEqual("INSTALLED", by["Sherlock"]["result"])
-        self.assertEqual("NOT INSTALLED", by["nmap"]["result"])
+        self.assertNotIn("nmap", by)   # Port Scan does not use the nmap program, so it is not listed
         self.assertTrue(all("no lookup made" in r["note"] for r in by.values()))
-        self.assertIn("3 of 7 installed", data["summary"])
+        self.assertIn("3 of 6 installed", data["summary"])
 
     def test_supabase_is_not_queried(self):
         data = self.run_check()
