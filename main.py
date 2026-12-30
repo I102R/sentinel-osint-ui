@@ -229,6 +229,7 @@ def module_source_summary(job_id, mod_id):
             state = "partial"
         sources.append({"name": name, "state": state, "ok": c["ok"], "failed": c["fail"],
                         "partial": c["partial"], "empty": c["empty"],
+                        "retried": c.get("retried", 0), "retry_why": c.get("retry_why", ""),
                         "why": c["why"] if state != "live" else ""})
     sources.sort(key=lambda x: x["name"])
     if not sources:
@@ -337,43 +338,131 @@ _BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 class HTTPFetchError(Exception):
     """Raised for any non-2xx response, so a refusal (401/403/429) can never be
     mistaken for 'no results'. Carries the status code and a short body."""
-    def __init__(self, status, body=""):
+    def __init__(self, status, body="", retry_after=None):
         super().__init__(f"HTTP {status}")
         self.status = status
         self.body = body
+        self.retry_after = retry_after      # seconds the service asked us to wait, when it said so
 
 
-def http_get(url, headers=None, timeout=10, ok_statuses=()):
-    """GET a URL and return the body as text. Non-2xx responses raise
-    HTTPFetchError unless the status is listed in ok_statuses (for APIs that
-    return a meaningful JSON body on, say, 404)."""
-    hdrs = {"User-Agent": DEFAULT_UA}
-    if headers:
-        hdrs.update(headers)
+# ── One retry for a busy or slow service ──────────────────────────────────────
+# Only lookups that name retry=True use this. Never keyed services (a retry could spend a paid or
+# limited credit), never POSTs, never the photo download, never command-line tools.
+RETRY_WAIT_SECONDS = float(os.environ.get("RETRY_WAIT_SECONDS", 2))
+RETRY_AFTER_MAX = 5                   # a longer Retry-After than this: do not retry
+RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+RETRY_MIN_ATTEMPT_SECONDS = 3         # a second attempt shorter than this is not worth making
+RETRY_RESERVE_SECONDS = 2             # left over for the module to write its report
+
+
+def _is_timeout(exc):
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return True
+    return isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None),
+                                                                 (socket.timeout, TimeoutError))
+
+
+def _parse_retry_after(value):
+    """Seconds from a Retry-After header, or None (also None for the date form)."""
+    try:
+        n = float(str(value).strip())
+        return n if n >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _job_seconds_left():
+    """Seconds left on the running job's shared deadline, or None outside a job."""
+    key = getattr(_ctx, "key", None)
+    job = jobs.get(key[0]) if key else None
+    dl = job.get("deadline") if job else None
+    return None if not dl else dl - time.time()
+
+
+def _retry_plan(exc, timeout):
+    """(seconds to wait, timeout for the second attempt) when one retry is allowed, else None.
+    Allowed for 429, 500, 502, 503, 504 and timeouts, and only if it still fits in the job's time."""
+    wait = RETRY_WAIT_SECONDS
+    if isinstance(exc, HTTPFetchError):
+        if exc.status not in RETRY_STATUSES:
+            return None
+        if exc.retry_after is not None:
+            if exc.retry_after > RETRY_AFTER_MAX:
+                return None
+            wait = max(wait, exc.retry_after)
+    elif not _is_timeout(exc):
+        return None
+    left = _job_seconds_left()
+    if left is None:
+        return wait, timeout
+    t2 = min(timeout, left - wait - RETRY_RESERVE_SECONDS)
+    return (wait, t2) if t2 >= RETRY_MIN_ATTEMPT_SECONDS else None
+
+
+def _attempt_why(exc):
+    return f"HTTP {exc.status}" if isinstance(exc, HTTPFetchError) else short_err(exc)
+
+
+def record_retry(name, first_why):
+    """Note that a request to this source needed a second attempt, so the report can say so."""
+    key = getattr(_ctx, "key", None)
+    if not key or not name:
+        return
+    with _ledger_lock:
+        s = _ledger.setdefault(key, {}).setdefault(name, {"ok": 0, "fail": 0, "partial": 0, "empty": 0, "why": ""})
+        s["retried"] = s.get("retried", 0) + 1
+        s["retry_why"] = str(first_why)[:120]
+
+
+def _get_once(url, hdrs, timeout, ok_statuses):
     req = urllib.request.Request(url, headers=hdrs, method="GET")
-    host = urllib.parse.urlsplit(url).hostname or url[:40]
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            body = r.read().decode("utf-8", "replace")
-        record_source(host, "ok")
-        return body
+            return r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         try:
             body = e.read().decode("utf-8", "replace")
         except Exception:
             body = ""
         if e.code in ok_statuses:
-            record_source(host, "ok")
             return body
-        record_source(host, "fail", f"HTTP {e.code}")
-        raise HTTPFetchError(e.code, body[:300])
-    except Exception as e:
-        record_source(host, "fail", short_err(e))
-        raise
+        raise HTTPFetchError(e.code, body[:300],
+                             _parse_retry_after(e.headers.get("Retry-After") if e.headers else None))
 
 
-def http_get_json(url, headers=None, timeout=10, ok_statuses=()):
-    return json.loads(http_get(url, headers=headers, timeout=timeout, ok_statuses=ok_statuses))
+def http_get(url, headers=None, timeout=10, ok_statuses=(), retry=False):
+    """GET a URL and return the body as text. Non-2xx responses raise
+    HTTPFetchError unless the status is listed in ok_statuses (for APIs that
+    return a meaningful JSON body on, say, 404). With retry=True a 429, 5xx or timeout
+    is tried once more after a short wait, if the job still has time for it."""
+    hdrs = {"User-Agent": DEFAULT_UA}
+    if headers:
+        hdrs.update(headers)
+    host = urllib.parse.urlsplit(url).hostname or url[:40]
+    first_why = None
+    tmo = timeout
+    while True:
+        try:
+            body = _get_once(url, hdrs, tmo, ok_statuses)
+        except Exception as e:
+            plan = _retry_plan(e, timeout) if (retry and first_why is None) else None
+            if plan:
+                first_why = _attempt_why(e)
+                time.sleep(plan[0])
+                tmo = plan[1]
+                continue
+            if first_why:
+                record_retry(host, first_why)
+            record_source(host, "fail", _attempt_why(e))
+            raise
+        record_source(host, "ok")
+        if first_why:
+            record_retry(host, first_why)
+        return body
+
+
+def http_get_json(url, headers=None, timeout=10, ok_statuses=(), retry=False):
+    return json.loads(http_get(url, headers=headers, timeout=timeout, ok_statuses=ok_statuses, retry=retry))
 
 
 def log_err(source, exc):
@@ -537,7 +626,7 @@ _DNS_TYPES = {"A": 1, "NS": 2, "CNAME": 5, "MX": 15, "TXT": 16, "AAAA": 28}
 def doh_query(name, rtype, timeout=8):
     url = ("https://cloudflare-dns.com/dns-query?name=" + urllib.parse.quote(name, safe="")
            + "&type=" + rtype)
-    data = http_get_json(url, headers={"Accept": "application/dns-json"}, timeout=timeout)
+    data = http_get_json(url, headers={"Accept": "application/dns-json"}, timeout=timeout, retry=True)
     want = _DNS_TYPES.get(rtype)
     return [a.get("data", "") for a in data.get("Answer", []) if a.get("type") == want]
 
@@ -564,7 +653,7 @@ def _vcard_fn(entity):
 def rdap_lookup(kind, value):
     """RDAP (the successor to WHOIS): free, no key. kind is 'domain' or 'ip'."""
     data = http_get_json("https://rdap.org/" + kind + "/" + urllib.parse.quote(value, safe=""),
-                         headers={"Accept": "application/rdap+json, application/json"}, timeout=15)
+                         headers={"Accept": "application/rdap+json, application/json"}, timeout=15, retry=True)
     out = []
     if kind == "domain":
         events = {e.get("eventAction"): e.get("eventDate") for e in data.get("events", [])}
@@ -603,7 +692,7 @@ def geoip_lookup(ip):
     when both providers are unavailable."""
     errors = []
     try:
-        d = http_get_json("https://ipwho.is/" + urllib.parse.quote(ip, safe=""), timeout=8)
+        d = http_get_json("https://ipwho.is/" + urllib.parse.quote(ip, safe=""), timeout=8, retry=True)
         if d.get("success") is False:
             raise ValueError(d.get("message", "lookup failed"))
         conn = d.get("connection") or {}
@@ -614,7 +703,7 @@ def geoip_lookup(ip):
     except Exception as e:
         errors.append(f"ipwho.is: {short_err(e)}")
     try:
-        d = http_get_json("https://ipapi.co/" + urllib.parse.quote(ip, safe="") + "/json/", timeout=8)
+        d = http_get_json("https://ipapi.co/" + urllib.parse.quote(ip, safe="") + "/json/", timeout=8, retry=True)
         if d.get("error"):
             raise ValueError(d.get("reason") or "provider error")
         return {"ip": d.get("ip", ip), "city": d.get("city"), "region": d.get("region"),
@@ -629,7 +718,7 @@ def geoip_lookup(ip):
 # ── Vehicle: live VIN decode (NHTSA vPIC, free, no key) ───────────────────────
 def nhtsa_decode_vin(vin):
     data = http_get_json("https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVinValues/"
-                         + urllib.parse.quote(vin, safe="") + "?format=json", timeout=12)
+                         + urllib.parse.quote(vin, safe="") + "?format=json", timeout=12, retry=True)
     r = (data.get("Results") or [{}])[0]
     wanted = [("Year", "ModelYear"), ("Make", "Make"), ("Model", "Model"), ("Trim", "Trim"),
               ("Body", "BodyClass"), ("Type", "VehicleType"), ("GVWR", "GVWR"),
@@ -692,7 +781,7 @@ def _sherlock_site_lists():
     candidate is (source, sites) and notes explains why a list was not usable."""
     cands, notes = [], {}
     try:
-        d = http_get_json(SHERLOCK_LIVE_LIST_URL, timeout=15)
+        d = http_get_json(SHERLOCK_LIVE_LIST_URL, timeout=15, retry=True)
         if _sherlock_list_ok(d):
             cands.append(("live", d))
         else:
@@ -1878,7 +1967,7 @@ def nppes_lookup(lines, first, last, states, city=""):
             params["city"] = city
         q = urllib.parse.urlencode(params)
         try:
-            data = http_get_json("https://npiregistry.cms.hhs.gov/api/?" + q, timeout=12)
+            data = http_get_json("https://npiregistry.cms.hhs.gov/api/?" + q, timeout=12, retry=True)
         except Exception as e:
             source_unavailable(lines, f"NPI Registry ({st})", e,
                                "Use the NPPES link below by hand.")
@@ -2616,7 +2705,7 @@ def module_social_media(target, job_id, dob="", ssn="", oln="", extra=None):
         ddg_url = ("https://api.duckduckgo.com/?q="
                    + urllib.parse.quote_plus(f"{name_quoted} social media")
                    + "&format=json&no_html=1")
-        ddg_data = http_get_json(ddg_url, timeout=10)
+        ddg_data = http_get_json(ddg_url, timeout=10, retry=True)
         if ddg_data.get("Abstract"):
             lines.append("=" * 50)
             lines.append("PUBLIC PROFILE SUMMARY")
@@ -3957,7 +4046,7 @@ def module_breach_leak(target, job_id, dob="", ssn="", oln="", extra=None):
         try:
             xon_url = ("https://api.xposedornot.com/v1/check-email/"
                        + urllib.parse.quote(email_subject, safe=""))
-            data = http_get_json(xon_url, timeout=10, ok_statuses=(404,))
+            data = http_get_json(xon_url, timeout=10, ok_statuses=(404,), retry=True)
             lines.append("=" * 50)
             lines.append("LIVE BREACH CHECK - XPOSEDORNOT (FREE API)")
             lines.append("=" * 50)
@@ -4247,7 +4336,7 @@ def module_business(target, job_id, dob="", ssn="", oln="", extra=None):
         ddg_url = ("https://api.duckduckgo.com/?q="
                    + urllib.parse.quote_plus(f"{target} company")
                    + "&format=json&no_html=1")
-        ddg_data = http_get_json(ddg_url, timeout=10)
+        ddg_data = http_get_json(ddg_url, timeout=10, retry=True)
         if ddg_data.get("Abstract"):
             lines.append("=" * 50)
             lines.append("PUBLIC BUSINESS SUMMARY")
@@ -5275,6 +5364,317 @@ def logout():
         log_auth_event(session["username"], "LOGOUT", f"User logged out | session={sid}",
                        _client_ip(), name=session.get("name", ""))
     return jsonify({"success": True, "revoked": bool(session)})
+
+
+# ── Admin deep check ──────────────────────────────────────────────────────────
+# One harmless, non-personal request to each live source, to see which answer and how long they take.
+# Admin only, rate limited (cooldown and a daily cap), one attempt per source (no retries), and every
+# run is written to the audit log (counts only, never the queries or any key).
+DEEP_CHECK_COOLDOWN_SECONDS = int(os.environ.get("DEEP_CHECK_COOLDOWN_SECONDS", 600))
+DEEP_CHECK_DAILY_MAX = int(os.environ.get("DEEP_CHECK_DAILY_MAX", 10))
+DEEP_CHECK_TIMEOUT = 10             # seconds for one source
+DEEP_CHECK_TOTAL_SECONDS = 25       # the whole check stops here
+DEEP_CHECK_WORKERS = 4              # at most this many at once, so investigators still get threads
+# WhoisXML's documentation does not say its balance check is free of credits, so it stays off until an
+# administrator turns it on. Shodan's and VirusTotal's key checks are on.
+WHOISXML_BALANCE_CHECK = os.environ.get("DEEP_CHECK_WHOISXML_BALANCE", "").strip() == "1"
+
+# The exact queries. None is a real person: reserved example names, a public DNS server, a wildcard
+# vehicle pattern, a hospital category and a plain topic. SETUP.md lists the same values (a test checks).
+DC_DOMAIN = "example.com"
+DC_IP = "8.8.8.8"
+DC_VIN = "1HGCM82633A*******"
+DC_EMAIL = "test@example.com"
+DC_TOPIC = "python programming language"
+DC_HTML_QUERY = '"iana example domains"'
+DC_NPPES = {"version": "2.1", "taxonomy_description": "Hospital", "state": "NM", "limit": "1"}
+
+_deep = {"lock": threading.Lock(), "running": False, "last_run": 0.0, "runs": [], "last_result": None}
+
+
+def _dc_scrub(text, secrets_):
+    """Remove any key (and its address-encoded form) from text before it is shown or stored."""
+    text = str(text)
+    for s in secrets_:
+        if s:
+            text = text.replace(s, "[key]").replace(urllib.parse.quote(s, safe=""), "[key]")
+    return text
+
+
+def _dc_dns():
+    d = http_get_json("https://cloudflare-dns.com/dns-query?name=" + DC_DOMAIN + "&type=A",
+                      headers={"Accept": "application/dns-json"}, timeout=DEEP_CHECK_TIMEOUT)
+    n = len(d.get("Answer") or []) if isinstance(d, dict) else 0
+    return ("ANSWERED", f"{n} record(s)") if n else ("FAILED", "the reply held no answer")
+
+
+def _dc_rdap():
+    d = http_get_json("https://rdap.org/domain/" + DC_DOMAIN,
+                      headers={"Accept": "application/rdap+json, application/json"}, timeout=DEEP_CHECK_TIMEOUT)
+    ok = isinstance(d, dict) and d.get("objectClassName") == "domain"
+    return ("ANSWERED", "") if ok else ("FAILED", "the reply was not a domain record")
+
+
+def _dc_ipwho():
+    d = http_get_json("https://ipwho.is/" + DC_IP, timeout=DEEP_CHECK_TIMEOUT)
+    ok = isinstance(d, dict) and d.get("success") is True and d.get("ip")
+    return ("ANSWERED", "") if ok else ("FAILED", str((d or {}).get("message", "the reply was not a location"))[:100])
+
+
+def _dc_ipapi():
+    d = http_get_json("https://ipapi.co/" + DC_IP + "/json/", timeout=DEEP_CHECK_TIMEOUT)
+    ok = isinstance(d, dict) and not d.get("error") and d.get("ip")
+    return ("ANSWERED", "") if ok else ("FAILED", str((d or {}).get("reason", "the reply was not a location"))[:100])
+
+
+def _dc_nhtsa():
+    d = http_get_json("https://vpic.nhtsa.dot.gov/api/vehicles/DecodeVinValues/" + urllib.parse.quote(DC_VIN, safe="*")
+                      + "?format=json", timeout=DEEP_CHECK_TIMEOUT)
+    ok = isinstance(d, dict) and isinstance(d.get("Results"), list) and d.get("Results")
+    return ("ANSWERED", "") if ok else ("FAILED", "the reply held no decode result")
+
+
+def _dc_nppes():
+    d = http_get_json("https://npiregistry.cms.hhs.gov/api/?" + urllib.parse.urlencode(DC_NPPES),
+                      timeout=DEEP_CHECK_TIMEOUT)
+    ok = isinstance(d, dict) and isinstance(d.get("result_count"), int)
+    return ("ANSWERED", f"{d['result_count']} result(s)") if ok else ("FAILED", "the reply was not a registry result")
+
+
+def _dc_ddg_instant():
+    d = http_get_json("https://api.duckduckgo.com/?q=" + urllib.parse.quote_plus(DC_TOPIC)
+                      + "&format=json&no_html=1", timeout=DEEP_CHECK_TIMEOUT)
+    return ("ANSWERED", "") if isinstance(d, dict) and "Abstract" in d else ("FAILED", "the reply was not an answer record")
+
+
+def _dc_ddg_html():
+    html = http_post("https://html.duckduckgo.com/html/", data={"q": DC_HTML_QUERY},
+                     headers={"User-Agent": "Mozilla/5.0"}, timeout=DEEP_CHECK_TIMEOUT)
+    # Same test the phone lookup uses: a challenge page is a block, not a result.
+    if re.search(r"anomaly|captcha|unusual traffic|are you a human", html, re.I) and "result__snippet" not in html:
+        return "BLOCKED", "served a challenge page (common from data-center addresses; not an app fault)"
+    if re.findall(r'class=.result__snippet.[^>]*>([^<]+)<', html):
+        return "ANSWERED", ""
+    return "FAILED", "answered with a page that held no results"
+
+
+def _dc_xposed():
+    d = http_get_json("https://api.xposedornot.com/v1/check-email/" + urllib.parse.quote(DC_EMAIL, safe=""),
+                      timeout=DEEP_CHECK_TIMEOUT, ok_statuses=(404,))
+    ok = isinstance(d, dict) and ("breaches" in d or "Error" in d or "error" in d)
+    return ("ANSWERED", "") if ok else ("FAILED", "the reply was not a breach-check record")
+
+
+def _dc_sherlock_list():
+    d = http_get_json(SHERLOCK_LIVE_LIST_URL, timeout=DEEP_CHECK_TIMEOUT)
+    ok = _sherlock_list_ok(d)
+    return ("ANSWERED", f"{len(d) - ('$schema' in d)} sites") if ok else ("FAILED", "the file did not look like a site list")
+
+
+def _dc_key_call(url, headers=None):
+    """Returns ('rejected'|'ok'|'failed', json_or_text). Never raises."""
+    try:
+        return "ok", http_get_json(url, headers=headers, timeout=DEEP_CHECK_TIMEOUT)
+    except HTTPFetchError as e:
+        return ("rejected" if e.status in (401, 403) else "failed"), f"HTTP {e.status}"
+    except Exception as e:
+        return "failed", short_err(e)
+
+
+def _dc_shodan(key):
+    kind, d = _dc_key_call("https://api.shodan.io/api-info?key=" + urllib.parse.quote(key, safe=""))
+    if kind == "rejected":
+        return "KEY REJECTED", f"Shodan refused this key ({d})"
+    if kind == "ok" and isinstance(d, dict) and "plan" in d:
+        credits = d.get("query_credits")
+        extra = f", query credits left: {credits}" if isinstance(credits, int) else ""
+        return "KEY VALID", f"plan: {str(d.get('plan'))[:30]}{extra}"
+    return "STATUS CHECK FAILED", d if kind == "failed" else "the reply was not a plan record"
+
+
+def _dc_virustotal(key):
+    kind, d = _dc_key_call("https://www.virustotal.com/api/v3/users/" + urllib.parse.quote(key, safe="")
+                           + "/overall_quotas", headers={"x-apikey": key})
+    if kind == "rejected":
+        return "KEY REJECTED", f"VirusTotal refused this key ({d})"
+    if kind == "ok" and isinstance(d, dict) and "data" in d:
+        return "KEY VALID", "the quota check answered (VirusTotal does not count it against quota)"
+    return "STATUS CHECK FAILED", d if kind == "failed" else "the reply was not a quota record"
+
+
+def _dc_whoisxml(key):
+    kind, d = _dc_key_call("https://user.whoisxmlapi.com/user-service/account-balance?apiKey="
+                           + urllib.parse.quote(key, safe=""))
+    if kind == "rejected":
+        return "KEY REJECTED", ("WhoisXML refused the key, or the account has no credits left "
+                                f"(it sends the same reply for both) ({d})")
+    if kind == "ok" and isinstance(d, (dict, list)):
+        return "KEY VALID", "the balance check answered"
+    return "STATUS CHECK FAILED", d if kind == "failed" else "the reply was not a balance record"
+
+
+def _tool_present(program, package=""):
+    if shutil.which(program):
+        return True
+    if package:
+        try:
+            from importlib import metadata
+            metadata.version(package)
+            return True
+        except Exception:
+            return False
+    return False
+
+
+def _deep_check_plan():
+    """The list of checks, in the order they are shown. group: live | key | tool | other.
+    A check with a fn is run (one attempt); one with a fixed result is only reported."""
+    env = lambda n: os.environ.get(n, "").strip()
+    plan = [
+        dict(group="live", name="Cloudflare DNS-over-HTTPS", query=f"{DC_DOMAIN}, type A", fn=_dc_dns),
+        dict(group="live", name="RDAP (rdap.org)", query=f"domain {DC_DOMAIN}", fn=_dc_rdap),
+        dict(group="live", name="ipwho.is", query=DC_IP, fn=_dc_ipwho),
+        dict(group="live", name="ipapi.co", query=DC_IP, fn=_dc_ipapi),
+        dict(group="live", name="NHTSA VIN decode", query=f"VIN pattern {DC_VIN} (wildcards, not a vehicle)", fn=_dc_nhtsa),
+        dict(group="live", name="NPI Registry (NPPES)",
+             query="taxonomy Hospital, state NM, limit 1 (no name)", fn=_dc_nppes),
+        dict(group="live", name="DuckDuckGo instant answer", query=DC_TOPIC, fn=_dc_ddg_instant),
+        dict(group="live", name="DuckDuckGo HTML search", query=DC_HTML_QUERY, fn=_dc_ddg_html),
+        dict(group="live", name="XposedOrNot breach check", query=DC_EMAIL, fn=_dc_xposed),
+        dict(group="live", name="Sherlock site list (GitHub)", query="the site list the app downloads", fn=_dc_sherlock_list),
+    ]
+    keyed = [
+        ("Shodan key check", "SHODAN_API_KEY", "GET api.shodan.io/api-info (your key is sent, never shown)", _dc_shodan, True),
+        ("VirusTotal key check", "VT_API_KEY", "GET /api/v3/users/<your key>/overall_quotas (your key is sent, never shown)",
+         _dc_virustotal, True),
+        ("WhoisXML key check", "WHOIS_API_KEY", "GET user.whoisxmlapi.com account-balance (your key is sent, never shown)",
+         _dc_whoisxml, WHOISXML_BALANCE_CHECK),
+        ("IPQS key check", "IPQS_API_KEY", "", None, False),
+        ("Numverify key check", "NUMVERIFY_API_KEY", "", None, False),
+    ]
+    why_not = {
+        "WHOIS_API_KEY": "WhoisXML's documentation does not say its balance check is free of credits, so it is switched off",
+        "IPQS_API_KEY": "no free status check was confirmed for this provider",
+        "NUMVERIFY_API_KEY": "no free status check was confirmed for this provider",
+    }
+    for name, var, query, fn, enabled in keyed:
+        key = env(var)
+        if not key:
+            plan.append(dict(group="key", name=name, query="", result="NO KEY SET", note=""))
+        elif fn and enabled:
+            plan.append(dict(group="key", name=name, query=query, fn=(lambda f=fn, k=key: f(k)),
+                             fail_result="STATUS CHECK FAILED", secrets=[key]))
+        else:
+            plan.append(dict(group="key", name=name, query="", result="NOT TESTED",
+                             note="a key is set, but its status was not checked: " + why_not.get(var, "")))
+    for name, program, package in (("dig", "dig", ""), ("whois", "whois", ""), ("nmap", "nmap", ""),
+                                   ("ExifTool", "exiftool", ""), ("Sherlock", "sherlock", "sherlock-project"),
+                                   ("Holehe", "holehe", "holehe"), ("Maigret", "maigret", "maigret")):
+        present = _tool_present(program, package)
+        plan.append(dict(group="tool", name=name, query="", result="INSTALLED" if present else "NOT INSTALLED",
+                         note="installed check only, no lookup made"))
+    with _audit_health_lock:
+        fallbacks = _audit_health["write_fallbacks"]
+    plan.append(dict(group="other", name="Supabase audit log", query="", result="NOT TESTED",
+                     note=("not queried here; " + (f"{fallbacks} save(s) fell back to the local file since the last restart"
+                           if SUPABASE_ENABLED else "Supabase is not configured"))))
+    return plan
+
+
+def _dc_run_one(item):
+    t0 = time.monotonic()
+    secrets_ = item.get("secrets", [])
+    try:
+        result, note = item["fn"]()
+    except Exception as e:
+        result, note = item.get("fail_result", "FAILED"), short_err(e)
+    return result, _dc_scrub(note, secrets_), int((time.monotonic() - t0) * 1000)
+
+
+def run_deep_check():
+    """Runs every check once and returns the rows. Never raises."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    plan = _deep_check_plan()
+    pool = ThreadPoolExecutor(max_workers=DEEP_CHECK_WORKERS)
+    futures = {i: pool.submit(_dc_run_one, item) for i, item in enumerate(plan) if "fn" in item}
+    wait(list(futures.values()), timeout=DEEP_CHECK_TOTAL_SECONDS)
+    pool.shutdown(wait=False, cancel_futures=True)
+    rows = []
+    for i, item in enumerate(plan):
+        row = {"group": item["group"], "name": item["name"], "query": item.get("query", ""),
+               "result": item.get("result", ""), "ms": None, "note": item.get("note", "")}
+        if i in futures:
+            f = futures[i]
+            if f.done():
+                row["result"], row["note"], row["ms"] = f.result()
+            else:
+                row["result"] = item.get("fail_result", "FAILED")
+                row["note"] = f"did not finish within {DEEP_CHECK_TOTAL_SECONDS} s"
+                row["ms"] = DEEP_CHECK_TOTAL_SECONDS * 1000
+        rows.append(row)
+    return rows
+
+
+def _deep_summary(rows):
+    live = [r for r in rows if r["group"] == "live"]
+    answered = sum(1 for r in live if r["result"] == "ANSWERED")
+    keys = [r for r in rows if r["group"] == "key"]
+    tools = [r for r in rows if r["group"] == "tool"]
+    timed = [r for r in live if r["ms"] is not None]
+    slowest = max(timed, key=lambda r: r["ms"]) if timed else None
+    text = f"{answered} of {len(live)} live sources answered"
+    if slowest:
+        text += f", slowest {slowest['name']} {slowest['ms'] / 1000:.1f} s"
+    text += "; keys: " + (", ".join(f"{r['name'].replace(' key check', '')} {r['result'].lower()}" for r in keys) or "none")
+    text += f"; tools: {sum(1 for r in tools if r['result'] == 'INSTALLED')} of {len(tools)} installed"
+    failed = [r["name"] for r in live if r["result"] != "ANSWERED"]
+    return text, failed
+
+
+@app.route("/api/admin/deep-check", methods=["POST"])
+def deep_check():
+    data = request.get_json(silent=True) or {}
+    session = verify_session_token(str(data.get("token", "")))
+    if not session or session.get("role") != "admin":
+        return jsonify({"error": "Unauthorized, admin access required"}), 403
+    ip = _client_ip()
+    who = session.get("name", "")
+    refused = None
+    with _deep["lock"]:
+        now = time.time()
+        _deep["runs"] = [t for t in _deep["runs"] if now - t < 86400]
+        if _deep["running"]:
+            refused = ("a deep check is already running", 30)
+        elif _deep["last_run"] and now - _deep["last_run"] < DEEP_CHECK_COOLDOWN_SECONDS:
+            refused = ("the cooldown has not finished", int(DEEP_CHECK_COOLDOWN_SECONDS - (now - _deep["last_run"])) + 1)
+        elif len(_deep["runs"]) >= DEEP_CHECK_DAILY_MAX:
+            refused = (f"the limit of {DEEP_CHECK_DAILY_MAX} deep checks in 24 hours is reached",
+                       int(86400 - (now - min(_deep["runs"]))) + 1)
+        else:
+            _deep["running"] = True
+            _deep["last_run"] = now
+            _deep["runs"].append(now)
+        last = _deep["last_result"]
+    if refused:
+        log_auth_event(session["username"], "DEEP_CHECK_BLOCKED", f"Deep check refused: {refused[0]}", ip, name=who,
+                       target="system")
+        return jsonify({"error": f"Deep check refused: {refused[0]}.", "retry_in": refused[1], "last": last}), 429
+    try:
+        t0 = time.monotonic()
+        rows = run_deep_check()
+        total_ms = int((time.monotonic() - t0) * 1000)
+        summary, failed = _deep_summary(rows)
+        result = {"success": True, "ran_at": datetime.utcnow().isoformat(timespec="seconds") + "Z",
+                  "total_ms": total_ms, "summary": summary, "results": rows,
+                  "next_allowed_in": DEEP_CHECK_COOLDOWN_SECONDS}
+        with _deep["lock"]:
+            _deep["last_result"] = result
+        detail = "Deep check: " + summary + ("; not answered: " + ", ".join(failed) if failed else "")
+        log_auth_event(session["username"], "DEEP_CHECK", detail, ip, name=who, target="system")
+        return jsonify(result)
+    finally:
+        with _deep["lock"]:
+            _deep["running"] = False
 
 
 @app.route("/api/auth/audit", methods=["POST"])

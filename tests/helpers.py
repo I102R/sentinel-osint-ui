@@ -7,11 +7,15 @@ Every test runs with:
 """
 import os
 import sys
+import io
+import json
 import socket
 import struct
 import subprocess
 import unittest
+import urllib.error
 import urllib.request
+from email.message import Message
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,13 +24,16 @@ if ROOT not in sys.path:
 
 # Made-up settings, applied before main.py is loaded. Anything real on this computer is removed first.
 for _k in list(os.environ):
-    if _k.startswith("USER_") or _k.startswith("SUPABASE") or _k in ("TRUSTED_IP_HEADER", "ALLOWED_ORIGINS"):
+    if (_k.startswith("USER_") or _k.startswith("SUPABASE") or _k.startswith("DEEP_CHECK")
+            or _k in ("TRUSTED_IP_HEADER", "ALLOWED_ORIGINS", "SHODAN_API_KEY", "VT_API_KEY", "WHOIS_API_KEY",
+                      "IPQS_API_KEY", "NUMVERIFY_API_KEY", "RETRY_WAIT_SECONDS")):
         del os.environ[_k]
 os.environ["SECRET_KEY"] = "test-only-secret-key-not-real"
 os.environ["ALLOWED_ORIGINS"] = "http://localhost"
 os.environ["USER_ALICE"] = "alice-test-password:user:Alice Tester"
 os.environ["USER_ADMINA"] = "admin-test-password:admin:Admin Tester"
 os.environ["USER_BOB"] = "bob-test-password:user:Bob Tester"
+os.environ["USER_ADMINB"] = "adminb-test-password:admin:Admin Bee Tester"
 
 import main  # noqa: E402  (must come after the settings above)
 
@@ -60,6 +67,7 @@ class FivetTestCase(unittest.TestCase):
         self.addCleanup(p.stop)
         main._login_attempts.clear()
         main._ip_failures.clear()
+        main._deep.update(running=False, last_run=0.0, runs=[], last_result=None)
         main._ip_diag_done = False
         self.client = main.app.test_client()
 
@@ -69,8 +77,55 @@ class FivetTestCase(unittest.TestCase):
     def audit_text(self):
         return repr(self.audit)
 
+    def fake_urlopen(self, handler):
+        """Replace the web request function. handler(url, call_number_for_this_url, timeout) returns a FakeResponse
+        or raises. Every request is kept in self.requests as a dict (url, method, timeout, headers, body)."""
+        self.requests = []
+        counts = {}
+
+        def fake(req, timeout=None, *a, **k):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            counts[url] = counts.get(url, 0) + 1
+            self.requests.append({"url": url, "method": getattr(req, "method", "GET"), "timeout": timeout,
+                                  "headers": dict(getattr(req, "headers", {}) or {}), "body": getattr(req, "data", None)})
+            return handler(url, counts[url], timeout)
+        p = mock.patch.object(urllib.request, "urlopen", fake)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def record_sleeps(self):
+        """Stop real waiting and remember how long the code asked to wait."""
+        self.sleeps = []
+        p = mock.patch.object(main.time, "sleep", lambda s: self.sleeps.append(s))
+        p.start()
+        self.addCleanup(p.stop)
+
     def actions(self):
         return [e.get("action") for e in self.audit]
+
+
+class FakeResponse:
+    """What urlopen returns: a body, usable in a with block."""
+
+    def __init__(self, body="{}", status=200):
+        self._b = body if isinstance(body, bytes) else (body if isinstance(body, str) else json.dumps(body)).encode()
+        self.status = status
+
+    def read(self):
+        return self._b
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def http_error(code, body="", retry_after=None):
+    headers = Message()
+    if retry_after is not None:
+        headers["Retry-After"] = str(retry_after)
+    return urllib.error.HTTPError("http://example.test/x", code, "error", headers, io.BytesIO(body.encode()))
 
 
 # ── Fake JPEG files with chosen EXIF and GPS tags (no image library needed) ──────────────────────────

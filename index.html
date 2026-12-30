@@ -174,6 +174,7 @@ select.idf{cursor:pointer;}
       <span><span class="dot-live"></span>LIVE</span>
       <span id="backendStatus" style="color:var(--warn)">⬤ BACKEND: NOT CONNECTED</span>
       <button onclick="showAuditLog()" id="auditBtn" style="display:none;padding:4px 10px;background:transparent;border:1px solid #00a896;color:#00a896;font-family:Share Tech Mono,monospace;font-size:9px;cursor:pointer;border-radius:2px;letter-spacing:1px;">AUDIT LOG</button>
+      <button onclick="runDeepCheck()" id="deepBtn" style="display:none;padding:4px 10px;background:transparent;border:1px solid #00a896;color:#00a896;font-family:Share Tech Mono,monospace;font-size:9px;cursor:pointer;border-radius:2px;letter-spacing:1px;">DEEP CHECK</button>
       <button onclick="logout()" style="padding:4px 10px;background:transparent;border:1px solid #ff3b3b;color:#ff3b3b;font-family:Share Tech Mono,monospace;font-size:9px;cursor:pointer;border-radius:2px;letter-spacing:1px;">LOGOUT</button>
       <span id="clock"></span>
     </div>
@@ -407,6 +408,8 @@ function init() {
   if (cfg) cfg.style.display = isAdmin ? 'block' : 'none';
   const auditBtn = document.getElementById('auditBtn');
   if (auditBtn) auditBtn.style.display = isAdmin ? 'inline-block' : 'none';
+  const deepBtn = document.getElementById('deepBtn');
+  if (deepBtn) deepBtn.style.display = isAdmin ? 'inline-block' : 'none';
   // Show identifier row on load since default type is PERSON
   const row = document.getElementById('identifierRow');
   if (row) row.style.display = 'flex';
@@ -797,7 +800,18 @@ function metaFrom(d) {
 const TOOL_LABEL = { sherlock: 'Sherlock', sherlock_project: 'Sherlock', maigret: 'Maigret', holehe: 'Holehe',
                      exiftool: 'ExifTool', whois: 'whois', dig: 'dig' };
 
+// Adds a plain note when a request only worked, or still failed, after a second attempt.
 function sourceLine(s) {
+  const base = sourceLineBase(s);
+  if (!s.retried) return base;
+  const first = s.retry_why || 'it failed';
+  if (s.state === 'live') {
+    return `${base} (${s.retried === 1 ? '1 request' : s.retried + ' requests'} answered only on a second attempt; first attempt: ${first})`;
+  }
+  return `${base} [retried once; first attempt: ${first}]`;
+}
+
+function sourceLineBase(s) {
   const name = TOOL_LABEL[s.name] || s.name;
   const why = s.why ? ` (${s.why})` : '';
   if (s.state === 'live') return `${name}: answered`;
@@ -1713,6 +1727,134 @@ async function logout() {
   authToken = null;
   location.reload();
 }
+
+// ── Deep check (admin) ──
+// One harmless test request to each live source. The server limits how often it can run.
+const DEEP_COLORS = { 'ANSWERED': '#39ff14', 'KEY VALID': '#39ff14', 'INSTALLED': '#39ff14',
+                      'FAILED': '#ff3b3b', 'KEY REJECTED': '#ff3b3b', 'STATUS CHECK FAILED': '#ff3b3b',
+                      'BLOCKED': '#ffb300', 'NOT INSTALLED': '#ffb300',
+                      'NOT TESTED': '#8aa0b4', 'NO KEY SET': '#8aa0b4' };
+let deepBusy = false, deepUntil = 0, deepTimer = null;
+
+function deepWait(sec) {
+  sec = Math.max(0, Math.round(sec || 0));
+  return sec >= 60 ? `${Math.floor(sec / 60)} min ${sec % 60} s` : `${sec} s`;
+}
+
+// Builds the panel from the server's answer. Text goes in with textContent, never as HTML.
+function renderDeepCheck(root, data, notice) {
+  root.textContent = '';
+  const el = (tag, text, css) => {
+    const n = document.createElement(tag);
+    if (text != null) n.textContent = text;
+    if (css) n.style.cssText = css;
+    root.appendChild(n);
+    return n;
+  };
+  el('h2', 'DEEP CHECK', 'color:#00a896;letter-spacing:3px;margin:0 0 8px;font-size:15px;');
+  if (notice) el('p', notice, 'color:#ffb300;font-size:12px;margin:0 0 10px;');
+  if (data && data.results) {
+    const when = data.ran_at ? new Date(data.ran_at).toLocaleString() : '';
+    el('p', `${data.summary}${when ? '. Run at ' + when : ''}`, 'font-size:12px;margin:0 0 10px;');
+    const table = el('table', null, 'width:100%;border-collapse:collapse;font-size:11px;');
+    const head = document.createElement('tr');
+    ['SOURCE', 'EXACT QUERY', 'RESULT', 'TIME', 'NOTE'].forEach(h => {
+      const th = document.createElement('th');
+      th.textContent = h;
+      th.style.cssText = 'text-align:left;padding:5px 6px;color:#00a896;border-bottom:1px solid #1a2a3a;';
+      head.appendChild(th);
+    });
+    table.appendChild(head);
+    data.results.forEach(r => {
+      const tr = document.createElement('tr');
+      const cells = [r.name, r.query || '', r.result, r.ms == null ? '' : (r.ms / 1000).toFixed(2) + ' s', r.note || ''];
+      cells.forEach((c, i) => {
+        const td = document.createElement('td');
+        td.textContent = c;
+        td.style.cssText = 'padding:5px 6px;border-bottom:1px solid #1a2a3a;vertical-align:top;'
+          + (i === 2 ? `color:${DEEP_COLORS[r.result] || '#c8d8e8'};font-weight:bold;` : '');
+        tr.appendChild(td);
+      });
+      table.appendChild(tr);
+    });
+    el('p', 'ANSWERED means the service replied in the expected form. It does not mean its data is complete. '
+      + 'A source that did not answer is not proof the app is broken, or fine: check it by hand.',
+      'color:#8aa0b4;font-size:11px;margin:10px 0 0;');
+  }
+  const close = el('button', 'CLOSE', 'margin-top:12px;padding:5px 14px;background:transparent;border:1px solid #00a896;'
+    + 'color:#00a896;font-family:inherit;cursor:pointer;');
+  close.onclick = () => { const o = document.getElementById('deepOverlay'); if (o) o.remove(); };
+}
+
+function deepRoot() {
+  let o = document.getElementById('deepOverlay');
+  if (!o) {
+    o = document.createElement('div');
+    o.id = 'deepOverlay';
+    o.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.8);z-index:9999;overflow:auto;padding:30px;';
+    const box = document.createElement('div');
+    box.id = 'deepBox';
+    box.style.cssText = 'max-width:1100px;margin:0 auto;background:#060a0f;border:1px solid #1a2a3a;padding:20px;'
+      + 'color:#c8d8e8;font-family:Share Tech Mono,monospace;';
+    o.appendChild(box);
+    document.body.appendChild(o);
+  }
+  return document.getElementById('deepBox');
+}
+
+// Keeps the button greyed out, with a countdown, until the server will accept another run.
+function deepCooldown(seconds) {
+  deepUntil = Date.now() + Math.max(0, seconds || 0) * 1000;
+  const btn = document.getElementById('deepBtn');
+  if (deepTimer) clearInterval(deepTimer);
+  const tick = () => {
+    if (!btn) return;
+    const left = Math.ceil((deepUntil - Date.now()) / 1000);
+    if (left <= 0) {
+      btn.disabled = false; btn.textContent = 'DEEP CHECK';
+      if (deepTimer) { clearInterval(deepTimer); deepTimer = null; }
+    } else {
+      btn.disabled = true; btn.textContent = `DEEP CHECK (${deepWait(left)})`;
+    }
+  };
+  tick();
+  if (deepUntil > Date.now()) deepTimer = setInterval(tick, 1000);
+}
+
+async function runDeepCheck() {
+  if (!isAdmin || deepBusy || Date.now() < deepUntil) return;
+  if (!confirm('Run a deep check? It sends one harmless test request to each free service (about 10 in all). '
+             + 'The server allows one every 10 minutes.')) return;
+  deepBusy = true;
+  const btn = document.getElementById('deepBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'CHECKING...'; }
+  const root = deepRoot();
+  renderDeepCheck(root, null, 'Running. This takes up to about 25 seconds.');
+  let wait = 0;
+  try {
+    const res = await fetch(`${BACKEND}/api/admin/deep-check`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: authToken }) });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 429) {
+      wait = data.retry_in || 0;
+      renderDeepCheck(root, data.last || null, `${data.error || 'Deep check refused.'} Available again in ${deepWait(wait)}.`
+        + (data.last ? ' Showing the last result.' : ''));
+    } else if (!res.ok || !data.results) {
+      renderDeepCheck(root, null, `The deep check could not be run (${data.error || 'HTTP ' + res.status}). `
+        + 'This says nothing about whether the sources are working.');
+    } else {
+      wait = data.next_allowed_in || 0;
+      renderDeepCheck(root, data, '');
+    }
+  } catch (e) {
+    renderDeepCheck(root, null, 'Could not reach the server, so the deep check did not run. '
+      + 'This says nothing about whether the sources are working.');
+  } finally {
+    deepBusy = false;
+    deepCooldown(wait);
+  }
+}
+// ── end of deep check ──
 
 async function showAuditLog() {
   if (!isAdmin) return;
