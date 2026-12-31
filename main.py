@@ -5048,6 +5048,18 @@ def get_users():
                 }
     return users
 
+
+def startup_account_line():
+    """One log line: how many USER_ variables became accounts, and their variable names.
+    Names only. Never any part of a value, a role or a display name. Variables that start with
+    USER_ but are not in the password:role:Name shape are listed as skipped, also by name only."""
+    loaded, skipped = [], []
+    for key, val in os.environ.items():
+        if key.startswith('USER_'):
+            (loaded if len(val.rsplit(':', 2)) == 3 else skipped).append(key)
+    return (f"[AUTH] Accounts loaded from settings: {len(loaded)} ({', '.join(sorted(loaded)) or 'none'}); "
+            f"USER_ settings skipped as not in account form: {len(skipped)} ({', '.join(sorted(skipped)) or 'none'})")
+
 # ── Persistent Audit Log ────────────────────────────────────────────────────
 # Primary: Supabase (persistent, SOC 2 compliant, survives deploys)
 # Fallback: local file (used only if Supabase env vars are not set)
@@ -6042,6 +6054,7 @@ def health():
 
 
 _restore_revocations()
+print(startup_account_line())
 
 
 @app.route("/")

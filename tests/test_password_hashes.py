@@ -358,3 +358,40 @@ class MakeHashScript(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StartupAccountLine(Base):
+    def test_line_has_names_and_count_but_no_value_role_or_display_name(self):
+        secrets = ["zq-secret-pw-1", "zq-secret-pw-2"]
+        with env_with(zed=f"{secrets[0]}:admin:Zed Madeup", yan=f"{secrets[1]}:user:Yan Madeup"):
+            line = main.startup_account_line()
+        self.assertIn("USER_ZED", line)
+        self.assertIn("USER_YAN", line)
+        for bad in secrets + ["Zed Madeup", "Yan Madeup", "Madeup", ":admin", ":user"]:
+            self.assertNotIn(bad, line)
+
+    def test_hashed_value_never_appears_in_the_line(self):
+        from werkzeug.security import generate_password_hash
+        h = generate_password_hash(PW_CARL, method="scrypt")
+        with env_with(carl=f"{h}:user:Carl Tester"):
+            line = main.startup_account_line()
+        self.assertIn("USER_CARL", line)
+        self.assertNotIn(h, line)
+        self.assertNotIn(h.split("$")[1], line)
+        self.assertNotIn("scrypt:", line)
+
+    def test_count_matches_the_loader_and_odd_settings_are_skipped_by_name_only(self):
+        with env_with(odd="no-colons-here-value"):
+            line = main.startup_account_line()
+            users = main.get_users()
+        self.assertNotIn("odd", users)
+        self.assertIn("Accounts loaded from settings: %d (" % len(users), line)
+        self.assertIn("skipped as not in account form: 1 (USER_ODD)", line)
+        self.assertNotIn("no-colons-here-value", line)
+
+    def test_line_is_printed_once_at_startup_without_values(self):
+        # the real startup call is the only print of this line; it uses the function tested above
+        with open(main.__file__, encoding="utf-8") as f:
+            src = f.read()
+        self.assertEqual(src.count("print(startup_account_line())"), 1)
+
