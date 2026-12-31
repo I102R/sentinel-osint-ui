@@ -211,11 +211,17 @@ class FindingsFilter(unittest.TestCase):
         self.assertIn("NOT a negative result", s["content"])
 
 
-TEXT_PAGE = """<!doctype html><meta charset="utf-8"><pre id="out"></pre><script>
+TEXT_PAGE = r"""<!doctype html><meta charset="utf-8"><pre id="out"></pre><script>
 var STATUS_LEGEND=[['LIVE DATA','x']]; var LEADS_NOTE='LEADS NOTE'; function finishedLine(i){return i;}
 %(code)s
 var reports=%(reports)s, res=[];
-try{ reports.forEach(function(r){res.push(reportAsText(r));}); }catch(e){res=[{error:String(e)}];}
+function pdfPlain(r){
+  return pdfLayout(r).map(function(p){
+    return p.ops.map(function(o){ var m=/\((.*)\) Tj ET$/.exec(o); return m ? m[1].replace(/\\([\\()])/g,'$1') : null; })
+      .filter(function(x){return x!==null;}).join('\n');
+  }).join('\n');
+}
+try{ reports.forEach(function(r){res.push({text: reportAsText(r), pdf: pdfPlain(r)});}); }catch(e){res=[{error:String(e)}];}
 document.getElementById('out').textContent=JSON.stringify(res);
 </script>"""
 
@@ -233,13 +239,15 @@ def text_report(mode):
 @unittest.skipUnless(BROWSER, "no Chrome or Edge found, so the report-text test was skipped "
                               "(set FIVET_BROWSER to a browser program to run it)")
 class ReportText(unittest.TestCase):
-    """The .txt report that is built from the findings-filter result."""
+    """The .txt report and the PDF report, both built from the findings-filter result. They are separate pieces of
+    code in index.html, so each is checked against the same facts, and a parity test fails if they ever disagree."""
 
     @classmethod
     def setUpClass(cls):
         with open(INDEX, encoding="utf-8") as f:
             src = f.read()
-        code = src[src.index("const FINDINGS_NOTE"):src.index("// Tell the server what was done with a finished run")]
+        code = (src[src.index("const FINDINGS_NOTE"):src.index("// Tell the server what was done with a finished run")]
+                + "\n" + src[src.index("const PDFG"):src.index("// Turns laid-out pages into the bytes of a PDF file.")])
         page = TEXT_PAGE % {"code": code, "reports": json.dumps([text_report("findings"), text_report("full")]).replace("</", "<\\/")}
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "page.html")
@@ -252,9 +260,10 @@ class ReportText(unittest.TestCase):
         if not m:
             raise AssertionError("the browser did not return a result")
         res = json.loads(html.unescape(m.group(1)))
-        if res and isinstance(res[0], dict):
+        if res and "error" in res[0]:
             raise AssertionError("the page script failed: " + res[0]["error"])
-        cls.findings, cls.full = res
+        cls.findings, cls.full = res[0]["text"], res[1]["text"]
+        cls.findings_pdf, cls.full_pdf = res[0]["pdf"], res[1]["pdf"]
 
     def test_findings_text_prints_findings_and_names_what_it_left_out(self):
         t = self.findings
@@ -264,6 +273,55 @@ class ReportText(unittest.TestCase):
         self.assertIn("Links Sec - LINKS ONLY", t)                                # ...but it is named
         self.assertIn("Manual-link subsections not printed (use the full report): MANUAL LINKS A; MANUAL LINKS B", t)
         self.assertIn("FINDINGS ONLY", t)
+
+    @staticmethod
+    def facts(t):
+        return {
+            "findings printed": "LIVE-FINDING-BODY" in t,
+            "links-only body printed": "SEARCH-LINK-BODY" in t,
+            "links-only section named": "links sec - links only" in t.lower(),   # headings differ in case, not in rule
+            "links-only listing heading": "links-only sections (listed by name, not printed here)" in t.lower(),
+            "omitted subsections named": "MANUAL LINKS A; MANUAL LINKS B" in t,
+            "omitted note present": "Manual-link subsections not printed (use the full report)" in t,
+            "findings-only title": "FINDINGS ONLY" in t,
+            "findings note": "Findings only. Sections that returned only search links" in t,
+        }
+
+    def test_the_pdf_follows_the_same_findings_only_rules_as_the_text(self):
+        t = self.facts(self.findings_pdf)
+        self.assertTrue(t["findings printed"])
+        self.assertFalse(t["links-only body printed"])                 # a links-only section is not printed
+        self.assertTrue(t["links-only listing heading"])
+        self.assertTrue(t["links-only section named"])                 # ...but it is named
+        self.assertTrue(t["omitted note present"])
+        self.assertTrue(t["omitted subsections named"])
+        self.assertTrue(t["findings-only title"])
+        self.assertTrue(t["findings note"])
+
+    def test_the_full_pdf_prints_every_section_and_leaves_nothing_out(self):
+        t = self.facts(self.full_pdf)
+        self.assertTrue(t["findings printed"])
+        self.assertTrue(t["links-only body printed"])
+        self.assertFalse(t["links-only listing heading"])
+        self.assertFalse(t["findings-only title"])
+        self.assertFalse(t["findings note"])
+
+    def test_every_pdf_page_footer_says_which_kind_of_report_it_is(self):
+        self.assertIn("Job j | Findings only", self.findings_pdf)
+        self.assertIn("Job j | Full report", self.full_pdf)
+        self.assertNotIn("| Findings only", self.full_pdf)
+
+    def test_the_pdf_source_status_lists_each_section_with_its_status(self):
+        for pdf in (self.findings_pdf, self.full_pdf):
+            lines = pdf.split("\n")
+            self.assertIn("Live Sec", lines)
+            self.assertIn("LIVE DATA", lines)          # the status sits beside its section name
+            self.assertIn("Links Sec", lines)
+            self.assertIn("LINKS ONLY", lines)
+
+    def test_the_text_and_the_pdf_never_disagree_about_what_is_printed_or_named(self):
+        self.assertEqual(self.facts(self.findings), self.facts(self.findings_pdf))
+        self.assertEqual(self.facts(self.full), self.facts(self.full_pdf))
 
     def test_full_text_prints_every_section_and_leaves_nothing_out(self):
         t = self.full
