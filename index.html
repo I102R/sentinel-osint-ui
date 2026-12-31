@@ -1191,34 +1191,51 @@ function reportMode() {
 }
 const isLinksOnly = s => s.status === 'LINKS ONLY';
 
-function reportAsText(r) {
+// The findings-only rules, written once. Both the text report and the PDF read this, so they cannot disagree about
+// which sections are printed, which are only named, what is said about left-out subsections, or how the report is titled.
+function findingsPlan(r) {
   const findings = r.mode === 'findings';
+  return {
+    findings,
+    title: 'FIVE T OSINT REPORT' + (findings ? ' - FINDINGS ONLY' : ''),
+    reportType: findings ? FINDINGS_NOTE : 'Full report',
+    kindLabel: findings ? 'Findings only' : 'Full report',
+    printed: r.sections.filter(s => !(findings && isLinksOnly(s))),
+    omittedNote: s => (s.omitted && s.omitted.length)
+      ? 'Manual-link subsections not printed (use the full report): ' + s.omitted.join('; ') : '',
+    linksOnly: findings ? r.sections.filter(isLinksOnly) : [],
+    linksOnlyTitle: 'Links-only sections',
+    linksOnlyNote: 'listed by name, not printed here',
+    linksOnlyLine: s => `${s.name} - LINKS ONLY`,
+  };
+}
+
+function reportAsText(r) {
+  const plan = findingsPlan(r);
   const bar = '='.repeat(50);
-  let o = `FIVE T OSINT REPORT${findings ? ' - FINDINGS ONLY' : ''}\n${bar}\n`;
+  let o = `${plan.title}\n${bar}\n`;
   if (r.caseNo) o += `Case / matter no.: ${r.caseNo}\n`;
   o += `Target: ${r.target}\nType: ${r.type}\n`;
   o += `Run by: ${r.operator}\n`;
   o += `${r.startedLabel}: ${r.started}\n`;
   o += `Report generated: ${r.generated}\n`;
-  o += `Report type: ${findings ? FINDINGS_NOTE : 'Full report'}\n`;
+  o += `Report type: ${plan.reportType}\n`;
   o += `Job ID: ${r.jobId}\n`;
   r.identifiers.forEach(line => { o += line + '\n'; });
   o += `${bar}\nNOTE: ${LEADS_NOTE}\n${bar}\n\nSOURCE STATUS\n${'-'.repeat(30)}\n`;
   r.sections.forEach(s => { o += `${s.name}: ${s.status}\n`; });
   o += '\nWhat the statuses mean:\n';
   STATUS_LEGEND.forEach(([k, v]) => { o += `  ${k}: ${v}\n`; });
-  r.sections.filter(s => !(findings && isLinksOnly(s))).forEach(s => {
+  plan.printed.forEach(s => {
     o += `\n\n${s.name.toUpperCase()} - ${s.status}${s.ranAt ? ' - finished ' + finishedLine(s.ranAt) : ''}\n${'-'.repeat(30)}\n`;
     if (s.sources) o += s.sources + '\n\n';
     o += `${s.content}\n`;
-    if (s.omitted && s.omitted.length) o += `\nManual-link subsections not printed (use the full report): ${s.omitted.join('; ')}\n`;
+    const note = plan.omittedNote(s);
+    if (note) o += `\n${note}\n`;
   });
-  if (findings) {
-    const lo = r.sections.filter(isLinksOnly);
-    if (lo.length) {
-      o += `\n\nLINKS-ONLY SECTIONS (listed by name, not printed here)\n${'-'.repeat(30)}\n`;
-      lo.forEach(s => { o += `${s.name} - LINKS ONLY\n`; });
-    }
+  if (plan.linksOnly.length) {
+    o += `\n\n${plan.linksOnlyTitle.toUpperCase()} (${plan.linksOnlyNote})\n${'-'.repeat(30)}\n`;
+    plan.linksOnly.forEach(s => { o += plan.linksOnlyLine(s) + '\n'; });
   }
   o += `\n${bar}\n${LEADS_NOTE}\n${bar}\n${r.version}\n`;
   if (r.caseNo) o += `Case / matter no.: ${r.caseNo}\n`;
@@ -1275,7 +1292,7 @@ const pdfEsc = s => s.replace(/[\\()]/g, '\\$&');
 
 // Lays the report out on Letter pages. Returns [{ ops: [...], links: [{rect, url}] }].
 function pdfLayout(r) {
-  const G = PDFG, findings = r.mode === 'findings';
+  const G = PDFG, plan = findingsPlan(r);
   const pages = [];
   let pg = null, y = 0;
   const newPage = () => { pg = { ops: [], links: [] }; pages.push(pg); y = G.H - G.MT; };
@@ -1364,7 +1381,7 @@ function pdfLayout(r) {
   };
 
   newPage();
-  text('F3', 18, G.ML, y - 18, pdfText('FIVE T OSINT REPORT' + (findings ? ' - FINDINGS ONLY' : '')));
+  text('F3', 18, G.ML, y - 18, pdfText(plan.title));
   y -= 28;
   if (r.caseNo) labelRow('Case / matter no.', r.caseNo);
   labelRow('Target', r.target);
@@ -1372,7 +1389,7 @@ function pdfLayout(r) {
   labelRow('Run by', r.operator);
   labelRow(r.startedLabel, r.started);
   labelRow('Report generated', r.generated);
-  labelRow('Report type', findings ? FINDINGS_NOTE : 'Full report');
+  labelRow('Report type', plan.reportType);
   labelRow('Job ID', r.jobId);
   r.identifiers.forEach(l => { const i = l.indexOf(': '); labelRow(l.slice(0, i), l.slice(i + 2)); });
   gap(8);
@@ -1391,7 +1408,7 @@ function pdfLayout(r) {
   para('What the statuses mean:', { font: 'F2' });
   STATUS_LEGEND.forEach(([k, v]) => para(`${k}: ${v}`));
 
-  r.sections.filter(s => !(findings && isLinksOnly(s))).forEach(s => {
+  plan.printed.forEach(s => {
     gap(10);
     heading(`${s.name} - ${s.status}`);
     if (s.ranAt) para('Finished ' + finishedLine(s.ranAt), { size: 8 });
@@ -1403,15 +1420,13 @@ function pdfLayout(r) {
       blank = false;
       para(ln);
     });
-    if (s.omitted && s.omitted.length) { gap(6); para('Manual-link subsections not printed (use the full report): ' + s.omitted.join('; '), { size: 8 }); }
+    const note = plan.omittedNote(s);
+    if (note) { gap(6); para(note, { size: 8 }); }
   });
-  if (findings) {
-    const lo = r.sections.filter(isLinksOnly);
-    if (lo.length) {
-      gap(10);
-      heading('Links-only sections (listed by name, not printed here)');
-      lo.forEach(s => para(`${s.name} - LINKS ONLY`));
-    }
+  if (plan.linksOnly.length) {
+    gap(10);
+    heading(`${plan.linksOnlyTitle} (${plan.linksOnlyNote})`);
+    plan.linksOnly.forEach(s => para(plan.linksOnlyLine(s)));
   }
   gap(12);
   box(LEADS_NOTE);
@@ -1424,7 +1439,7 @@ function pdfLayout(r) {
     text('F1', 7, G.ML, 46, pdfText(r.version));
     const pn = `Page ${i + 1} of ${N}`;
     text('F1', 7, G.W - G.MR - pn.length * 4.2, 46, pn);
-    text('F1', 7, G.ML, 36, pdfText([r.caseNo ? 'Matter ' + r.caseNo : '', 'Job ' + r.jobId, findings ? 'Findings only' : 'Full report'].filter(Boolean).join(' | ')));
+    text('F1', 7, G.ML, 36, pdfText([r.caseNo ? 'Matter ' + r.caseNo : '', 'Job ' + r.jobId, plan.kindLabel].filter(Boolean).join(' | ')));
   });
   return pages;
 }

@@ -319,6 +319,11 @@ class ReportText(unittest.TestCase):
             self.assertIn("Links Sec", lines)
             self.assertIn("LINKS ONLY", lines)
 
+    def test_the_left_out_note_appears_only_for_sections_that_left_something_out(self):
+        # In the full report the links-only section is printed and has no omitted subsections: no note for it.
+        for t in (self.full, self.full_pdf, self.findings, self.findings_pdf):
+            self.assertEqual(1, t.count("Manual-link subsections not printed"))
+
     def test_the_text_and_the_pdf_never_disagree_about_what_is_printed_or_named(self):
         self.assertEqual(self.facts(self.findings), self.facts(self.findings_pdf))
         self.assertEqual(self.facts(self.full), self.facts(self.full_pdf))
