@@ -386,7 +386,7 @@ class StartupAccountLine(Base):
             users = main.get_users()
         self.assertNotIn("odd", users)
         self.assertIn("Accounts loaded from settings: %d (" % len(users), line)
-        self.assertIn("skipped as not in account form: 1 (USER_ODD)", line)
+        self.assertIn("not loaded: 1 (USER_ODD (not in password:role:name form))", line)
         self.assertNotIn("no-colons-here-value", line)
 
     def test_line_is_printed_once_at_startup_without_values(self):
@@ -395,3 +395,113 @@ class StartupAccountLine(Base):
             src = f.read()
         self.assertEqual(src.count("print(startup_account_line())"), 1)
 
+
+class AccountRules(Base):
+    """Only genuine accounts load: role on a fixed list (capitals and spaces ignored), plain name, nothing empty.
+    The role text is kept as written, so what an account can do does not change."""
+
+    def users_with(self, **kw):
+        with env_with(**kw):
+            return main.get_users()
+
+    def test_three_role_spellings_load(self):
+        u = self.users_with(rx="pw-one:Admin:Rex Madeup", ry="pw-two:investigator:Ray Madeup",
+                            rz="pw-three: ADMIN :Rez Madeup")
+        self.assertIn("rx", u)
+        self.assertIn("ry", u)
+        self.assertIn("rz", u)
+
+    def test_admin_user_and_investigator_all_load_as_written(self):
+        u = self.users_with(ra="pw:admin:A Madeup", rb="pw:user:B Madeup", rc="pw:investigator:C Madeup")
+        self.assertEqual([u["ra"]["role"], u["rb"]["role"], u["rc"]["role"]], ["admin", "user", "investigator"])
+
+    def test_role_text_is_not_rewritten_so_permissions_do_not_change(self):
+        u = self.users_with(rx="pw-one:Admin:Rex Madeup", rz="pw-three: admin :Rez Madeup")
+        self.assertEqual(u["rx"]["role"], "Admin")          # still not exactly "admin": same access as today
+        self.assertEqual(u["rz"]["role"], " admin ")
+
+    def test_only_exact_admin_is_an_administrator_at_login(self):
+        with env_with(rx="pw-rx-madeup:Admin:Rex Madeup", ry="pw-ry-madeup:investigator:Ray Madeup",
+                      rw="pw-rw-madeup:admin:Rew Madeup"):
+            roles = {}
+            for i, (name, pw) in enumerate((("rx", "pw-rx-madeup"), ("ry", "pw-ry-madeup"), ("rw", "pw-rw-madeup"))):
+                r = self.login(name, pw, ip=f"8.8.{i + 20}.1")
+                self.assertEqual(r.status_code, 200)
+                roles[name] = r.get_json()["role"]
+        self.assertEqual(roles, {"rx": "Admin", "ry": "investigator", "rw": "admin"})
+        self.assertFalse(main.get_users()["alice"]["role"] == "admin")
+
+    def test_unknown_or_empty_role_is_not_an_account(self):
+        u = self.users_with(rq="pw:superuser:Q Madeup", rr="pw::R Madeup", rs="pw:administrator:S Madeup")
+        for n in ("rq", "rr", "rs"):
+            self.assertNotIn(n, u)
+
+    def test_run_command_is_refused_by_name_in_any_case_and_cannot_log_in(self):
+        for var in ("RUN_COMMAND", "Run_Command"):
+            with mock.patch.dict(os.environ, {"USER_" + var: "cmd-pw-madeup:admin:Cmd Madeup"}):
+                self.assertNotIn("run_command", main.get_users())
+                self.assertEqual(self.login("run_command", "cmd-pw-madeup", ip="8.8.30.1").status_code, 401)
+                self.assertIn("USER_RUN_COMMAND (blocked name)", main.startup_account_line().upper().replace("BLOCKED NAME", "blocked name"))
+
+    def test_other_rules_empty_password_empty_name_odd_username(self):
+        u = self.users_with(rt=":user:T Madeup", ru="pw:user:  ", **{"bad-name": "pw:user:V Madeup"})
+        self.assertNotIn("rt", u)
+        self.assertNotIn("ru", u)
+        self.assertNotIn("bad-name", u)
+        self.assertNotIn("x" * 33, self.users_with(**{"x" * 33: "pw:user:W Madeup"}))
+
+    def test_skipped_settings_show_by_name_and_reason_only_never_a_value(self):
+        with env_with(rq="zz-secret-pw:superuser:Q Madeup"):
+            line = main.startup_account_line()
+        self.assertIn("USER_RQ (role not on the list)", line)
+        for bad in ("zz-secret-pw", "superuser", "Q Madeup"):
+            self.assertNotIn(bad, line)
+
+    def test_health_counts_refused_settings_and_odd_admin_spelling_without_names(self):
+        with env_with(rq="pw:superuser:Q Madeup", rx="pw:Admin:X Madeup"):
+            r = self.client.get("/api/health")
+        info = r.get_json()["user_settings"]
+        self.assertEqual(info, {"not_loaded": 1, "admin_spelled_differently": 1})
+        self.assertNotIn("RQ", r.get_data(as_text=True).upper().replace("REQUEST", ""))
+
+    def test_existing_four_test_accounts_still_load(self):
+        self.assertEqual(len(main.get_users()), 4)
+
+    def test_make_hash_accepts_investigator_and_keeps_pasted_role_text(self):
+        for pasted_role in ("investigator", "Admin", " admin "):
+            seq = iter([f"mh-pass-madeup:{pasted_role}:Mh Madeup"])
+            value, role, _ = make_hash.build_value(prompt_secret=lambda *_: next(seq), prompt=lambda *_: "")
+            self.assertEqual(role, pasted_role)
+            self.assertTrue(value.endswith(f":{pasted_role}:Mh Madeup"))
+        seq = iter(["", "new-pw-madeup", "new-pw-madeup"])
+        answers = iter(["Investigator", "Mh Madeup"])
+        value, role, _ = make_hash.build_value(prompt_secret=lambda *_: next(seq), prompt=lambda *_: next(answers))
+        self.assertEqual(role, "investigator")
+
+    def test_make_hash_refuses_a_role_off_the_list(self):
+        seq = iter(["mh-pass-madeup:superuser:Mh Madeup"])
+        with self.assertRaises(SystemExit):
+            make_hash.build_value(prompt_secret=lambda *_: next(seq), prompt=lambda *_: "")
+
+    def test_access_is_unchanged_only_exact_admin_reaches_admin_features(self):
+        """Deep check is admin-only. Capitals or other roles load as accounts but get no admin access, as before."""
+        with env_with(rx="pw-rx-madeup:Admin:Rex Madeup", ry="pw-ry-madeup:investigator:Ray Madeup",
+                      rw="pw-rw-madeup:admin:Rew Madeup"):
+            codes = {}
+            for i, (name, pw) in enumerate((("rx", "pw-rx-madeup"), ("ry", "pw-ry-madeup"), ("rw", "pw-rw-madeup"))):
+                tok = self.login(name, pw, ip=f"8.8.{i + 40}.1").get_json()["token"]
+                with mock.patch.object(main, "run_deep_check", side_effect=RuntimeError("stop here")):
+                    try:
+                        codes[name] = self.client.post("/api/admin/deep-check", json={"token": tok}).status_code
+                    except RuntimeError:
+                        codes[name] = "reached the deep check"
+        self.assertEqual(codes["rx"], 403)
+        self.assertEqual(codes["ry"], 403)
+        self.assertNotEqual(codes["rw"], 403)
+
+    def test_startup_line_never_shows_a_role_in_any_form(self):
+        with env_with(rv="pw-rv-madeup:investigator:Rv Madeup"):
+            line = main.startup_account_line()
+        self.assertIn("USER_RV", line)
+        self.assertNotIn("investigator", line.lower())
+        self.assertNotIn("rv madeup", line.lower())

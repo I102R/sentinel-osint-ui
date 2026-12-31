@@ -5035,30 +5035,34 @@ def get_users():
     users = {}
     for key, val in os.environ.items():
         if key.startswith('USER_'):
-            username = key[5:].lower()
             # Format: password:role:Display Name. rsplit keeps ':' legal in a password.
-            parts = val.rsplit(':', 2)
-            if len(parts) == 3:
-                users[username] = {
-                    'password': parts[0],
-                    'role': parts[1],
-                    'name': parts[2],
-                    # plain (old way), hashed (scrypt), or unreadable (looks like a hash but is damaged)
-                    'kind': passwords.classify(parts[0]),
-                }
+            # Only a genuine account is loaded (role on a fixed list, plain name, nothing empty); see passwords.parse_account.
+            account, _why = passwords.parse_account(key, val)
+            if account:
+                users[key[5:].lower()] = account
     return users
+
+
+def skipped_user_settings():
+    """{variable name: reason} for USER_ settings that were not loaded as accounts. Names and fixed reasons only."""
+    out = {}
+    for key, val in os.environ.items():
+        if key.startswith('USER_'):
+            account, why = passwords.parse_account(key, val)
+            if not account:
+                out[key] = why
+    return out
 
 
 def startup_account_line():
     """One log line: how many USER_ variables became accounts, and their variable names.
-    Names only. Never any part of a value, a role or a display name. Variables that start with
-    USER_ but are not in the password:role:Name shape are listed as skipped, also by name only."""
-    loaded, skipped = [], []
-    for key, val in os.environ.items():
-        if key.startswith('USER_'):
-            (loaded if len(val.rsplit(':', 2)) == 3 else skipped).append(key)
-    return (f"[AUTH] Accounts loaded from settings: {len(loaded)} ({', '.join(sorted(loaded)) or 'none'}); "
-            f"USER_ settings skipped as not in account form: {len(skipped)} ({', '.join(sorted(skipped)) or 'none'})")
+    Names only. Never any part of a value, a role or a display name. USER_ variables that were not loaded
+    are listed by name with a fixed reason phrase."""
+    loaded = sorted(k for k in os.environ if k.startswith('USER_') and passwords.parse_account(k, os.environ[k])[0])
+    skipped = skipped_user_settings()
+    sk = ', '.join(f"{k} ({skipped[k]})" for k in sorted(skipped)) or 'none'
+    return (f"[AUTH] Accounts loaded from settings: {len(loaded)} ({', '.join(loaded) or 'none'}); "
+            f"USER_ settings not loaded: {len(skipped)} ({sk})")
 
 # ── Persistent Audit Log ────────────────────────────────────────────────────
 # Primary: Supabase (persistent, SOC 2 compliant, survives deploys)
@@ -6048,6 +6052,9 @@ def health():
         "session_revocation": _revocation_state["restored"],
         # How the USER_ passwords are stored: counts only, never a name or a value.
         "user_passwords": passwords.counts(get_users()),
+        # Counts only: USER_ settings refused as accounts, and accounts whose role is an admin spelled other than exactly "admin" (these have ordinary access).
+        "user_settings": {"not_loaded": len(skipped_user_settings()),
+                          "admin_spelled_differently": sum(1 for u in get_users().values() if u["role"] != "admin" and u["role"].strip().lower() == "admin")},
         # True when any audit entry since the last restart could not be saved to Supabase.
         "audit_degraded": bool(_audit_health["write_fallbacks"] or _audit_health["last_read_error"])
     })

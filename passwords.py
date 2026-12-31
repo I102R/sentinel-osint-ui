@@ -96,3 +96,33 @@ def counts(users):
         k = u.get("kind", PLAIN)
         out["plain_text" if k == PLAIN else k] += 1
     return out
+
+
+# ── Which USER_ settings count as accounts ─────────────────────────────────────────────────────────────
+# A setting is an account only if its role is on this list (capitals and surrounding spaces ignored), its
+# name is plain letters/digits/underscore, and password and display name are not empty. The code itself only
+# treats the exact text "admin" as an administrator, so what an account can do depends on the role text as written.
+ROLES = ("admin", "user", "investigator")
+BLOCKED_NAMES = ("run_command",)     # looks like a system setting, never an account (USER_RUN_COMMAND)
+_USERNAME_RE = re.compile(r"^[a-z0-9_]{1,32}$")
+
+
+def parse_account(key, val):
+    """(account, None) for a genuine account, or (None, reason) for a USER_ setting that is not one.
+    The reason is a short fixed phrase, never any part of the value. The role is kept exactly as written."""
+    username = key[5:].lower()
+    if username in BLOCKED_NAMES:
+        return None, "blocked name"
+    if not _USERNAME_RE.match(username):
+        return None, "name not allowed"
+    parts = val.rsplit(":", 2)
+    if len(parts) != 3:
+        return None, "not in password:role:name form"
+    password, role, name = parts
+    if not password:
+        return None, "empty password"
+    if role.strip().lower() not in ROLES:
+        return None, "role not on the list"
+    if not name.strip():
+        return None, "empty display name"
+    return {"password": password, "role": role, "name": name, "kind": classify(password)}, None

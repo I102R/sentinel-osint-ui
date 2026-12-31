@@ -13,7 +13,7 @@ import sys
 
 import passwords
 
-ROLES = ("admin", "user")
+ROLES = passwords.ROLES
 
 
 def copy_to_clipboard(text):
@@ -43,7 +43,7 @@ def build_value(prompt_secret=None, prompt=None):
         parts = pasted.strip().rsplit(":", 2)
         if len(parts) != 3 or not parts[0]:
             raise SystemExit("That does not look like password:role:Display Name. Nothing was changed.")
-        password, role, name = parts[0], parts[1].strip(), parts[2].strip()
+        password, role, name = parts[0], parts[1], parts[2].strip()   # role kept exactly as pasted: what the account can do must not change
         if passwords.classify(password) != passwords.PLAIN:
             raise SystemExit("That value already holds a hash (or something shaped like one). Nothing was changed.")
     else:
@@ -52,10 +52,10 @@ def build_value(prompt_secret=None, prompt=None):
             raise SystemExit("The two entries did not match, or were empty. Nothing was changed.")
         if passwords.classify(password) != passwords.PLAIN:
             raise SystemExit("That password starts like a hash prefix; pick another. Nothing was changed.")
-        role = prompt("Role (admin or user): ").strip()
+        role = prompt("Role (" + ", ".join(ROLES) + "): ").strip().lower()
         name = prompt("Display name: ").strip()
-    if role not in ROLES:
-        raise SystemExit("The role must be admin or user. Nothing was changed.")
+    if role.strip().lower() not in ROLES:
+        raise SystemExit("The role must be one of: " + ", ".join(ROLES) + ". Nothing was changed.")
     if not name or ":" in name:
         raise SystemExit("The display name must not be empty or contain a colon. Nothing was changed.")
     hashed = passwords.make_hash(password)
